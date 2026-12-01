@@ -30,7 +30,7 @@ import { EnginePicker } from './toolbar/EnginePicker.js';
 import { FileMenu, loadFileActions } from './toolbar/FileMenu.js';
 import { ThemePicker } from './toolbar/ThemePicker.js';
 import { optionsForOpening } from './state/engine-options.js';
-import { firstVisitHelp } from './state/first-visit.js';
+import { firstVisitHelp, markHelpShown } from './state/first-visit.js';
 import { HelpButton, HelpMount, type HelpDeps, type HelpRequest } from './toolbar/HelpButton.js';
 
 function browserSchedule(fn: () => void, ms: number): Cancel {
@@ -121,8 +121,16 @@ export function App({ boot }: { readonly boot: AppBoot }) {
     if (boot.store.persistent !== true || boot.notices.includes('storage-failed')) preloadSave();
     for (const t of boot.toasts ?? []) toasts.push(t.message, t.kind);
     // HD6: a first visit opens help at the quick start, focus left alone.
-    const help = signal<HelpRequest | null>(firstVisitHelp(boot, () => localStorage) ? { focus: 'none' } : null);
-    return { pipeline, toasts, autosave, session, storedSvg, help, helpDeps: { measurer, store: boot.store, pipeline, toasts } };
+    const firstVisit = firstVisitHelp(boot, () => localStorage);
+    const help = signal<HelpRequest | null>(firstVisit ? { focus: 'none' } : null);
+    // Remembered once the drawer has mounted (fix round 1, item 6).
+    let pendingFirstVisit = firstVisit;
+    const helpMounted = (): void => {
+      if (!pendingFirstVisit) return;
+      pendingFirstVisit = false;
+      markHelpShown(() => localStorage);
+    };
+    return { pipeline, toasts, autosave, session, storedSvg, help, helpMounted, helpDeps: { measurer, store: boot.store, pipeline, toasts } };
   }, []);
   const { pipeline, toasts, autosave, session, storedSvg, help } = app;
 
@@ -343,7 +351,7 @@ export function App({ boot }: { readonly boot: AppBoot }) {
           fitRequest={fitRequest}
           storedSvg={storedSvg}
         />
-        <HelpMount state={help} deps={helpDeps} />
+        <HelpMount state={help} deps={helpDeps} onMounted={app.helpMounted} />
       </div>
       <DiagnosticsPanel pipeline={pipeline} view={view} onHelp={(code) => (help.value = { id: `diag/${code}`, focus: 'entry' })} />
       <Toasts toasts={toasts} />

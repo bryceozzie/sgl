@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { firstVisitHelp, HELP_SHOWN_KEY, type FlagStorage } from '../src/state/first-visit.js';
+import { firstVisitHelp, HELP_SHOWN_KEY, markHelpShown, type FlagStorage } from '../src/state/first-visit.js';
 
 /**
  * HD6 (DD-13 §14): on a first visit only — no stored document to reopen, so
@@ -25,6 +25,10 @@ describe('the first-visit flag (HD6)', () => {
   it('a first visit (boot created the example) opens help once, and remembers it', () => {
     const storage = memory();
     expect(firstVisitHelp(example, () => storage)).toBe(true);
+    // Deciding does not use the first visit up: only the drawer's mounting does (fix round 1, item 6).
+    expect(storage.data).toEqual({});
+    expect(firstVisitHelp(example, () => storage)).toBe(true);
+    markHelpShown(() => storage);
     expect(storage.data[HELP_SHOWN_KEY]).toBe('1');
     expect(firstVisitHelp(example, () => storage)).toBe(false);
   });
@@ -38,7 +42,6 @@ describe('the first-visit flag (HD6)', () => {
   it('a share link opened with nothing stored is a first visit too: the recipient is new to SGL', () => {
     const storage = memory();
     expect(firstVisitHelp({ created: true, notices: ['share-opened'] }, () => storage)).toBe(true);
-    expect(storage.data[HELP_SHOWN_KEY]).toBe('1');
   });
 
   it('an invalid share link that fell back to the example is still a first visit', () => {
@@ -71,5 +74,12 @@ describe('the first-visit flag (HD6)', () => {
     } };
     expect(firstVisitHelp(example, () => readOnly)).toBe(true);
     expect(firstVisitHelp({ created: false, notices: [] }, () => throwing)).toBe(false);
+    expect(() => markHelpShown(() => throwing)).not.toThrow();
+    expect(() => markHelpShown(() => undefined)).not.toThrow();
+    expect(() =>
+      markHelpShown(() => {
+        throw new DOMException('denied', 'SecurityError');
+      }),
+    ).not.toThrow();
   });
 });

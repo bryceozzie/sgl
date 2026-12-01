@@ -50,11 +50,16 @@ export function HelpButton({ state }: { readonly state: Signal<HelpRequest | nul
   );
 }
 
-export function HelpMount({ state, deps }: { readonly state: Signal<HelpRequest | null>; readonly deps: HelpDeps }) {
+/** `onMounted` is called each time the drawer has mounted (not when its chunk failed to load). */
+export function HelpMount({ state, deps, onMounted }: { readonly state: Signal<HelpRequest | null>; readonly deps: HelpDeps; readonly onMounted?: () => void }) {
   const open = state.value !== null;
   const [help, setHelp] = useState<typeof import('../help/help.js')>();
   useEffect(() => {
     if (open && help === undefined) loadHelp().then(setHelp, () => (state.value = null));
   }, [open]);
-  return open && help !== undefined ? <help.HelpDrawer state={state} deps={deps} /> : null;
+  const mounted = open && help !== undefined;
+  useEffect(() => {
+    if (mounted) onMounted?.();
+  }, [mounted]);
+  return mounted ? <help.HelpDrawer state={state} deps={deps} /> : null;
 }
