@@ -57,7 +57,7 @@
 export default [
   {
     name: 'core (entry + static imports + layout worker), gzip',
-    path: ['apps/web/dist/assets/*.js', 'apps/web/dist/assets/*.css', '!apps/web/dist/assets/elk-*.js', '!apps/web/dist/assets/share-*.js', '!apps/web/dist/assets/file-actions-*.js', '!apps/web/dist/assets/engine-options-form-*.js', '!apps/web/dist/assets/documents-menu-*.js', '!apps/web/dist/assets/imports-*.js', '!apps/web/dist/assets/filename-*.js', '!apps/web/dist/assets/rich-text-*.js', '!apps/web/dist/assets/run-faces-*.js', '!apps/web/dist/assets/std-trees-*.js', '!apps/web/dist/assets/help-*.js', '!apps/web/dist/assets/help-content-*.js', '!apps/web/dist/assets/help-preview-*.js', '!apps/web/dist/assets/help-*.css', '!apps/web/dist/assets/reference-*.js'],
+    path: ['apps/web/dist/assets/*.js', 'apps/web/dist/assets/*.css', '!apps/web/dist/assets/elk-*.js', '!apps/web/dist/assets/share-*.js', '!apps/web/dist/assets/file-actions-*.js', '!apps/web/dist/assets/engine-options-form-*.js', '!apps/web/dist/assets/documents-menu-*.js', '!apps/web/dist/assets/imports-*.js', '!apps/web/dist/assets/filename-*.js', '!apps/web/dist/assets/rich-text-*.js', '!apps/web/dist/assets/run-faces-*.js', '!apps/web/dist/assets/std-trees-*.js', '!apps/web/dist/assets/help-*.js', '!apps/web/dist/assets/help-content-*.js', '!apps/web/dist/assets/help-preview-*.js', '!apps/web/dist/assets/help-*.css', '!apps/web/dist/assets/reference-*.js', '!apps/web/dist/assets/compose-*.js'],
     gzip: true,
     limit: '184 kB',
   },
