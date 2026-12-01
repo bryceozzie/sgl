@@ -63,7 +63,7 @@ function route(...pts: [number, number][]): EdgeLayout {
 
 const box = (x: number, y: number, w = 10, h = 10): Frame => ({ x, y, w, h });
 const leaves = (...ids: string[]) => ids.map((i) => node(i));
-const measure = (s: ReturnType<typeof scene>) => tidiness(s.input, s.result);
+const measure = (s: ReturnType<typeof scene>, options?: Readonly<Record<string, unknown>>) => tidiness(s.input, s.result, options);
 
 const CORNERS = { a: box(0, 0), b: box(90, 90), c: box(90, 0), d: box(0, 90) };
 
@@ -126,9 +126,37 @@ describe('tidiness (G38)', () => {
     expect(measure(o).inversions).toBe(1);
   });
 
+  it('reads the rank axis from the direction, not from which siblings line up', () => {
+    // Declared c, b, a; equal widths, one column, no two in a rank: nothing is out of order (down).
+    const chain = [node('c'), node('b'), node('a')];
+    const down = scene(chain, [], { a: box(0, 0), b: box(0, 100), c: box(0, 200) }, {});
+    expect(measure(down).inversions).toBe(0);
+    expect(measure(down, { direction: 'down' }).inversions).toBe(0);
+    // The same chain left to right: one row, one per rank.
+    const right = scene(chain, [], { a: box(0, 0), b: box(100, 0), c: box(200, 0) }, {});
+    expect(measure(right, { direction: 'right' }).inversions).toBe(0);
+    expect(measure(right, { direction: 'left' }).inversions).toBe(0);
+  });
+
   it('measures a column-ranked layout along the other axis', () => {
+    // direction: right ranks along x; p and q share a column, so their y order is compared.
     const s = scene(leaves('p', 'q'), [], { p: box(0, 100), q: box(0, 0) }, {});
-    expect(measure(s).inversions).toBe(1);
+    expect(measure(s, { direction: 'right' }).inversions).toBe(1);
+    expect(measure(s, { direction: 'left' }).inversions).toBe(1);
+    // Under the default (down) they are different ranks.
+    expect(measure(s).inversions).toBe(0);
+  });
+
+  it('puts siblings of different sizes in one rank when a frame edge or the centre lines up', () => {
+    const nodes = leaves('p', 'q');
+    // Same top, different heights (centres differ): one rank, p is right of q.
+    expect(measure(scene(nodes, [], { p: box(100, 0, 10, 40), q: box(0, 0, 10, 10) }, {})).inversions).toBe(1);
+    // Same bottom edge.
+    expect(measure(scene(nodes, [], { p: box(100, 0, 10, 40), q: box(0, 30, 10, 10) }, {})).inversions).toBe(1);
+    // Same centre.
+    expect(measure(scene(nodes, [], { p: box(100, 0, 10, 40), q: box(0, 15, 10, 10) }, {})).inversions).toBe(1);
+    // Right-ranked: the column's left edge.
+    expect(measure(scene(nodes, [], { p: box(0, 100, 40, 10), q: box(0, 0, 10, 10) }, {}), { direction: 'right' }).inversions).toBe(1);
   });
 
   it('counts an edge through a leaf that is not an end, and an edge through an unrelated container', () => {
@@ -145,7 +173,52 @@ describe('tidiness (G38)', () => {
     expect(t.throughLeaves).toBe(0);
   });
 
-  it('is pure: the same answer twice, and the inputs untouched', () => {
+  const NODES4 = leaves('a', 'b', 'c', 'd');
+  const two = (p: EdgeLayout, q: EdgeLayout) => measure(scene(NODES4, [edge('ab', 'a', 'b'), edge('cd', 'c', 'd')], CORNERS, { ab: p, cd: q })).crossings;
+
+  it('counts a route that passes exactly through a vertex of another, once', () => {
+    const flat = route([0, 50], [100, 50]);
+    expect(two(flat, route([20, 0], [50, 50], [80, 100]))).toBe(1);
+    expect(two(route([20, 0], [50, 50], [80, 100]), flat)).toBe(1);
+    // Touching and turning back is not a crossing.
+    expect(two(flat, route([20, 0], [50, 50], [80, 0]))).toBe(0);
+    // Vertex on vertex: touching, then passing through.
+    expect(two(route([0, 0], [50, 50], [100, 0]), route([0, 100], [50, 50], [100, 100]))).toBe(0);
+    expect(two(route([0, 0], [50, 50], [100, 100]), route([0, 100], [50, 50], [100, 0]))).toBe(1);
+  });
+
+  it('counts two routes that share a collinear trunk once if they swap sides, not if they stay', () => {
+    expect(two(route([0, 0], [30, 50], [70, 50], [100, 100]), route([0, 100], [30, 50], [70, 50], [100, 0]))).toBe(1);
+    expect(two(route([0, 0], [30, 50], [70, 50], [100, 0]), route([0, 100], [30, 50], [70, 50], [100, 100]))).toBe(0);
+    // Opposite directions along the trunk.
+    expect(two(route([0, 0], [30, 50], [70, 50], [100, 100]), route([100, 0], [70, 50], [30, 50], [0, 100]))).toBe(1);
+    // A trunk from a shared node, then a split: no crossing.
+    expect(two(route([0, 0], [50, 0], [100, 50]), route([0, 0], [50, 0], [100, -50]))).toBe(0);
+  });
+
+  it('does not count a redundant midpoint or a zero-length segment as a bend', () => {
+    const s = scene(NODES4, [edge('ab', 'a', 'b'), edge('cd', 'c', 'd')], CORNERS, {
+      ab: route([5, 5], [50, 50], [95, 95]),
+      cd: route([95, 5], [95, 5], [50, 50], [5, 95]),
+    });
+    const t = measure(s);
+    expect(t.bends).toBe(0);
+    expect(t.straight).toBe(2);
+    // A real bend beside a redundant point still counts one.
+    const b = scene(NODES4, [edge('ab', 'a', 'b')], CORNERS, { ab: route([5, 5], [5, 30], [5, 50], [95, 50]) });
+    expect(measure(b).bends).toBe(1);
+  });
+
+  it('does not count a leaf inside an endpoint container as an edge through a leaf', () => {
+    const cn = [node('c', null, ['c.k']), node('c.k', 'c'), node('y')];
+    const cf = { c: { x: 0, y: 0, w: 60, h: 60 }, 'c.k': box(20, 20, 20, 20), y: box(100, 20) };
+    const out = scene(cn, [edge('cy', 'c', 'y')], cf, { cy: route([30, 30], [100, 30]) });
+    expect(measure(out).throughLeaves).toBe(0);
+    const into = scene(cn, [edge('yc', 'y', 'c')], cf, { yc: route([100, 30], [30, 30]) });
+    expect(measure(into).throughLeaves).toBe(0);
+  });
+
+  it('is pure:the same answer twice, and the inputs untouched', () => {
     const s = scene(leaves('a', 'b', 'c', 'd'), [edge('ab', 'a', 'b'), edge('cd', 'c', 'd')], CORNERS, { ab: route([5, 5], [95, 95]), cd: route([95, 5], [5, 95]) });
     const before = JSON.stringify(s);
     expect(measure(s)).toEqual(measure(s));
