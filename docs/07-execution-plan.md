@@ -2477,6 +2477,7 @@ failed previews are not cached and the host is kept while a job runs; an example
 another engine starts with that engine's default options; "Open as new document" is guarded while
 pending and reports when it cannot open; a stale heading focus is dropped; the first-visit flag is
 set once the drawer has mounted; search scoring is index-safe. Boot 181.84 kB of 184.
+**Fix round 2:** the `browser` project's dependency scan failed on `virtual:sgl-help-content` (only `apps/web/vite.config.ts` provided it), so Vite skipped pre-bundling and re-optimised mid-run from a clean tree, reloading the page under 7 running browser tests. The root `vitest.config.ts` now gives that project the real `helpContentPlugin()`; `help-content.browser.test.ts` checks the real content loads.
 
 **Load-sensitive tests hardened, `test/harden-timing`** (branched from `main`; tests and docs
 only, not merged). Tests that failed at load 8–19 on 4 cores and passed when quiet now measure what

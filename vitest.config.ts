@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { helpContentPlugin } from './apps/web/build/help-plugin.js';
 
 // DD-09 §3.1 — the unit/golden/property levels run under Node with no DOM shims,
 // which is also the NFR-2 isomorphic-core check.
@@ -31,6 +32,13 @@ export default defineConfig({
       {
         // `apps/web/test/canvas.browser.test.ts` mounts the Preact `Canvas`.
         esbuild: { jsx: 'automatic', jsxImportSource: 'preact' },
+        // `apps/web/vite.config.ts` provides `virtual:sgl-help-content`, which
+        // the help modules these tests reach import; without it here the
+        // dependency scan fails ("imported but could not be resolved"), Vite
+        // skips pre-bundling and discovers dependencies mid-run, reloading the
+        // page under the running tests (the same trap as the JSX runtime
+        // below). The real plugin, so the tests see the real compiled content.
+        plugins: [helpContentPlugin()],
         // The dependency scan must see the JSX runtime import esbuild injects
         // into `.tsx`: discovered mid-run instead (a cold `node_modules/.vite`,
         // as after the standard clean command), Vite re-optimises and reloads
