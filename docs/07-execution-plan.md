@@ -2539,7 +2539,7 @@ way: `elk`'s declared `rank` hint and `grid`'s `span` are accepted and never rea
 (DD-15 §15).
 
 **DD-15 branch 1, `feat/tidy-metrics`** (from `main` at `0787449`; not merged). Nothing user-visible, no
-golden changed, no dependency, no diagnostic code, no boot cost (`pnpm size` 181.14 kB gzipped against
+golden changed, no dependency, no diagnostic code, no boot cost (`pnpm size` 181.84 kB gzipped against
 184 kB, and `tidiness` is in no app chunk: it lives in `@sgl/layout-api/conformance` beside the checks).
 `tidiness(input, result, options)` (G38) returns, per document: `edges`, `crossings` (one per contact between
 two routes where one passes to the other side, so through a vertex or along a shared trunk counts; a shared
