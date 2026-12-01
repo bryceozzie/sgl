@@ -20,6 +20,7 @@ import {
   type LayoutEngine,
   type LayoutInput,
   type EdgeLayout,
+  type LabelPlacement,
   type LayoutResult,
   type NodeLayout,
   type NodeSizing,
@@ -1014,6 +1015,32 @@ describe('the per-box cache (DD-14 C32)', () => {
     const maps = new LayoutCache();
     expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map([['gap', 9]]) }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
     expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map() }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
+  });
+
+  it('fix round 1, item 3: a request aborted after its last check ends no generation either', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const a = inputOf(TWO);
+    const b = inputOf({ ...TWO, tree: { ...TWO.tree, b: ['b.x'] } });
+    await both(root, box, a, cache); // b@a, c
+    await both(root, box, b, cache); // b@b; b@a is kept one more request
+    // The same root engine, whose result aborts the request when the
+    // composer sorts the labels: after its last check, before it returns.
+    const controller = new AbortController();
+    const late: LayoutEngine = {
+      ...root,
+      capabilities: { ...root.capabilities, labelPlacement: true },
+      async layout(i, c) {
+        const r = await root.layout(i, c);
+        const label = { frame: { x: 0, y: 0, w: 1, h: 1 }, align: 'start', baseline: 'top' };
+        Object.defineProperty(label, 'labelId', { enumerable: true, get: () => (controller.abort(), 'l:a') });
+        return { ...r, labels: [label as LabelPlacement] };
+      },
+    };
+    await composeLayout(late, b, {}, PLAN, registry(late, box), ctx(controller), cache);
+    expect(controller.signal.aborted).toBe(true);
+    expect(await both(root, box, a, cache)).toEqual([]); // b@a is still there
   });
 });
 

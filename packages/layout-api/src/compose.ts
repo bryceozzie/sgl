@@ -638,7 +638,9 @@ export async function composeLayout(
   const orderedEdges: Record<EdgeId, LayoutResult['edges'][EdgeId]> = {};
   for (const e of graph.edges) if (merged.edges[e.id] !== undefined) orderedEdges[e.id] = merged.edges[e.id]!;
   labels.sort((a, b) => (a.labelId < b.labelId ? -1 : a.labelId > b.labelId ? 1 : 0));
-  cache?.finish();
+  // A request aborted after its last check did not run to the end either
+  // (fix round 1, item 3): it ends no generation.
+  if (!ctx.signal.aborted) cache?.finish();
   return { ...merged, nodes: orderedNodes, edges: orderedEdges, labels };
 }
 
