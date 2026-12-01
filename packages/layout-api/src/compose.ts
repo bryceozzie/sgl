@@ -82,6 +82,21 @@ function wellFormedPlan(plan: unknown): boolean {
   );
 }
 
+/** `rec[key]` only if `rec` has `key` as its own property (fix round 1,
+ *  item 5): ids are text from the document or the worker's message, and a
+ *  plain object answers `constructor`, `toString` or `__proto__` from its
+ *  prototype. */
+function getOwn<K extends string, T>(rec: Readonly<Record<K, T>>, key: K): T | undefined {
+  return Object.hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+/** `rec[key] = value` as an own property, even for `__proto__`, which plain
+ *  assignment would make the object's prototype instead. */
+function setOwn<K extends string, T>(rec: Record<K, T>, key: K, value: T): void {
+  if (key === '__proto__') Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+  else rec[key] = value;
+}
+
 /** A box's leaf sizing in its parent's view (C24): fixed at its own engine's
  *  size, with a leaf's insets (no title band: the title is already placed). */
 function boxSizing(sizing: NodeSizing | undefined, size: Size): NodeSizing {
@@ -90,8 +105,8 @@ function boxSizing(sizing: NodeSizing | undefined, size: Size): NodeSizing {
 }
 
 /** Lookups over one graph that `layoutView` reuses across a request's views:
- *  each node's position in `graph.order`, and the indices in `graph.edges` of
- *  the edges at each node. */
+ *  each node's first position in `graph.order`, and the indices in
+ *  `graph.edges` of the edges at each node. */
 export interface ViewIndex {
   readonly position: ReadonlyMap<NodeId, number>;
   readonly incident: ReadonlyMap<NodeId, readonly number[]>;
@@ -99,7 +114,9 @@ export interface ViewIndex {
 
 export function viewIndex(graph: SemanticGraph): ViewIndex {
   const position = new Map<NodeId, number>();
-  graph.order.forEach((id, i) => position.set(id, i));
+  graph.order.forEach((id, i) => {
+    if (!position.has(id)) position.set(id, i);
+  });
   const incident = new Map<NodeId, number[]>();
   const add = (id: NodeId, i: number): void => {
     const list = incident.get(id);
@@ -128,7 +145,11 @@ export function viewIndex(graph: SemanticGraph): ViewIndex {
  *   counts as present, a port on the scope node does not), except a self-loop
  *   on the scope node, which belongs to its parent's view (the box's outside).
  *   Every other edge crosses a boundary and is drawn after composition.
- * - **Order:** `graph.order`, filtered in place (so traversal is unchanged).
+ * - **Order:** `graph.order`, filtered in place (so traversal is unchanged),
+ *   each id once, at its first place.
+ *
+ * Every lookup by id is of an own property (`getOwn`, `setOwn`), so a node
+ * named `constructor` or `__proto__` is no different (fix round 1, item 5).
  *
  * With an `index` of `input.graph` (`viewIndex`), the edges and the order are
  * found from the view's own nodes instead of by a pass over the whole graph:
@@ -143,22 +164,22 @@ export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: Read
   const labelSizes: Record<LabelId, Size> = {};
   const addLabel = (id: LabelId | null): void => {
     if (id === null) return;
-    const spec = graph.labels[id];
+    const spec = getOwn(graph.labels, id);
     if (spec === undefined) return;
-    labels[id] = spec;
-    const size = input.labelSizes[id];
-    if (size !== undefined) labelSizes[id] = size;
+    setOwn(labels, id, spec);
+    const size = getOwn(input.labelSizes, id);
+    if (size !== undefined) setOwn(labelSizes, id, size);
   };
 
   const stack: NodeId[] = [];
   if (scope === null) {
     for (let i = graph.rootChildren.length - 1; i >= 0; i -= 1) stack.push(graph.rootChildren[i]!);
   } else {
-    const node = graph.nodes[scope];
+    const node = getOwn(graph.nodes, scope);
     if (node !== undefined) {
-      nodes[scope] = { ...node, parent: null, ports: [] };
-      const s = input.sizing[scope];
-      if (s !== undefined) sizing[scope] = s;
+      setOwn(nodes, scope, { ...node, parent: null, ports: [] });
+      const s = getOwn(input.sizing, scope);
+      if (s !== undefined) setOwn(sizing, scope, s);
       addLabel(node.labelId);
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
@@ -166,28 +187,33 @@ export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: Read
   // Iterative (DD-12 N28): a document may nest deeper than the call stack.
   while (stack.length > 0) {
     const id = stack.pop()!;
-    const node = graph.nodes[id];
+    const node = getOwn(graph.nodes, id);
     if (node === undefined) continue;
     const box = boxes.get(id);
     if (box !== undefined) {
-      nodes[id] = { ...node, children: [], labelId: null };
-      sizing[id] = boxSizing(input.sizing[id], box);
+      setOwn(nodes, id, { ...node, children: [], labelId: null });
+      setOwn(sizing, id, boxSizing(getOwn(input.sizing, id), box));
       continue;
     }
-    nodes[id] = node;
-    const s = input.sizing[id];
-    if (s !== undefined) sizing[id] = s;
+    setOwn(nodes, id, node);
+    const s = getOwn(input.sizing, id);
+    if (s !== undefined) setOwn(sizing, id, s);
     addLabel(node.labelId);
     for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
   }
 
-  const present = (end: GraphEdge['from']): boolean => nodes[end.node] !== undefined && !(end.node === scope && end.port !== undefined);
+  const present = (end: GraphEdge['from']): boolean => Object.hasOwn(nodes, end.node) && !(end.node === scope && end.port !== undefined);
   const keep = (e: GraphEdge): boolean => present(e.from) && present(e.to) && !(e.from.node === scope && e.to.node === scope);
   let edges: GraphEdge[];
   let order: NodeId[];
   if (index === undefined) {
     edges = graph.edges.filter(keep);
-    order = graph.order.filter((id) => nodes[id] !== undefined);
+    const seen = new Set<NodeId>();
+    order = graph.order.filter((id) => {
+      if (seen.has(id) || !Object.hasOwn(nodes, id)) return false;
+      seen.add(id);
+      return true;
+    });
   } else {
     // The same two lists from the view's own nodes, not the whole graph's:
     // an edge the view keeps has its source in the view, and `graph.order`'s
@@ -514,15 +540,15 @@ export async function composeLayout(
   //    graph.order.
   const byNode = new Map<NodeId, LayoutScope>();
   for (const s of plan) {
-    const node = graph.nodes[s.node];
+    const node = getOwn(graph.nodes, s.node);
     if (node === undefined || node.hidden || byNode.has(s.node)) continue;
-    if (!node.children.some((c) => graph.nodes[c]?.hidden === false)) continue;
+    if (!node.children.some((c) => getOwn(graph.nodes, c)?.hidden === false)) continue;
     byNode.set(s.node, s);
   }
   const boundaries = graph.order.filter((id) => byNode.has(id));
   const active = new Set<NodeId>(boundaries);
   const enclosing = (id: NodeId): NodeId | null => {
-    for (let at = graph.nodes[id]?.parent ?? null; at !== null; at = graph.nodes[at]?.parent ?? null) if (active.has(at)) return at;
+    for (let at = getOwn(graph.nodes, id)?.parent ?? null; at !== null; at = getOwn(graph.nodes, at)?.parent ?? null) if (active.has(at)) return at;
     return null;
   };
 
@@ -547,7 +573,7 @@ export async function composeLayout(
       const outcome = await runScope(engine, view, opts, ctx, cache);
       if (!outcome.ok) return { view, outcome };
       const resized = [...boxes].filter(([id, size]) => {
-        const f = outcome.result.nodes[id]?.frame;
+        const f = getOwn(outcome.result.nodes, id)?.frame;
         return f !== undefined && (Math.abs(f.w - size.w) > 1 / 64 || Math.abs(f.h - size.h) > 1 / 64);
       });
       if (resized.length === 0) return { view, outcome };
@@ -559,11 +585,12 @@ export async function composeLayout(
     const id = boundaries[i]!;
     const scope = byNode.get(id)!;
     const { view, outcome } = await runLayer(id, engines(scope.engine), scope.options);
-    const frame = outcome.ok ? outcome.result.nodes[id]?.frame : undefined;
+    const frame = outcome.ok ? getOwn(outcome.result.nodes, id)?.frame : undefined;
     if (outcome.ok && frame !== undefined) {
       const local = moved(outcome.result, -frame.x, -frame.y, outcome.determinism === 'quantized');
       stored.set(id, local);
-      sizes.set(id, { w: local.nodes[id]!.frame.w, h: local.nodes[id]!.frame.h });
+      const own = getOwn(local.nodes, id)!.frame;
+      sizes.set(id, { w: own.w, h: own.h });
       for (const e of view.graph.edges) assigned.add(e.id);
       continue;
     }
@@ -582,7 +609,7 @@ export async function composeLayout(
     rootRaw = await root.layout(rootView, { ...ctx, options });
     if (describeShapeError(rootRaw) !== null) return rootRaw;
     const resized = [...boxes].filter(([id, size]) => {
-      const f = rootRaw.nodes[id]?.frame;
+      const f = getOwn(rootRaw.nodes, id)?.frame;
       return f !== undefined && (Math.abs(f.w - size.w) > 1 / 64 || Math.abs(f.h - size.h) > 1 / 64);
     });
     if (resized.length === 0) break;
@@ -615,13 +642,14 @@ export async function composeLayout(
     const note = notesOf.get(id);
     if (note !== undefined) notes.push(note);
     const local = stored.get(id);
-    const placed = nodes[id];
+    const placed = getOwn(nodes, id);
     if (local === undefined || placed === undefined) continue;
     const abs = moved(local, placed.frame.x, placed.frame.y, false);
-    for (const [nid, layout] of Object.entries(abs.nodes)) nodes[nid as NodeId] = layout;
+    for (const [nid, layout] of Object.entries(abs.nodes)) setOwn(nodes, nid as NodeId, layout);
     // The box's own ports are its parent's (C22).
-    nodes[id] = placed.ports === undefined ? abs.nodes[id]! : { ...abs.nodes[id]!, ports: placed.ports };
-    Object.assign(edges, abs.edges);
+    const self = getOwn(abs.nodes, id)!;
+    setOwn(nodes, id, placed.ports === undefined ? self : { ...self, ports: placed.ports });
+    for (const [eid, layout] of Object.entries(abs.edges)) setOwn(edges, eid as EdgeId, layout);
     labels.push(...abs.labels);
     notes.push(...(abs.notes ?? []));
   }
@@ -633,7 +661,11 @@ export async function composeLayout(
   if (crossing.length > 0) {
     merged = routeStraight(input, merged, ctx.metrics);
     const own: Record<LabelId, LabelSpec> = {};
-    for (const e of crossing) if (e.labelId !== null && graph.labels[e.labelId] !== undefined) own[e.labelId] = graph.labels[e.labelId]!;
+    for (const e of crossing) {
+      if (e.labelId === null) continue;
+      const spec = getOwn(graph.labels, e.labelId);
+      if (spec !== undefined) setOwn(own, e.labelId, spec);
+    }
     labels.push(...placeLabels({ ...input, graph: { ...graph, labels: own } }, merged, ctx.metrics).labels);
   }
 
@@ -641,10 +673,15 @@ export async function composeLayout(
   // edges in `graph.edges` order, labels by id (`placeLabels`' own order). So
   // a `grid` box in a `grid` document gives `grid`'s own result (C31).
   const orderedNodes: Record<NodeId, NodeLayout> = {};
-  for (const id of graph.order) if (nodes[id] !== undefined) orderedNodes[id] = nodes[id]!;
-  for (const id of Object.keys(nodes).sort() as NodeId[]) if (orderedNodes[id] === undefined) orderedNodes[id] = nodes[id]!;
+  for (const id of [...graph.order, ...(Object.keys(nodes).sort() as NodeId[])]) {
+    const layout = getOwn(nodes, id);
+    if (layout !== undefined && !Object.hasOwn(orderedNodes, id)) setOwn(orderedNodes, id, layout);
+  }
   const orderedEdges: Record<EdgeId, LayoutResult['edges'][EdgeId]> = {};
-  for (const e of graph.edges) if (merged.edges[e.id] !== undefined) orderedEdges[e.id] = merged.edges[e.id]!;
+  for (const e of graph.edges) {
+    const layout = getOwn(merged.edges, e.id);
+    if (layout !== undefined) setOwn(orderedEdges, e.id, layout);
+  }
   labels.sort((a, b) => (a.labelId < b.labelId ? -1 : a.labelId > b.labelId ? 1 : 0));
   // A request aborted after its last check did not run to the end either
   // (fix round 1, item 3): it ends no generation.
@@ -666,8 +703,8 @@ function innerBoxes(graph: SemanticGraph, scope: NodeId | null, sizes: ReadonlyM
   const out = new Map<NodeId, Size>();
   for (const [id, size] of sizes) {
     if (!active.has(id)) continue;
-    let at = graph.nodes[id]?.parent ?? null;
-    while (at !== null && !active.has(at)) at = graph.nodes[at]?.parent ?? null;
+    let at = getOwn(graph.nodes, id)?.parent ?? null;
+    while (at !== null && !active.has(at)) at = getOwn(graph.nodes, at)?.parent ?? null;
     if (at === scope) out.set(id, size);
   }
   return out;
@@ -679,7 +716,7 @@ export function placingEngines(graph: SemanticGraph, plan: LayoutPlan, rootEngin
   const byNode = new Map<NodeId, string>();
   for (const s of plan) if (!byNode.has(s.node)) byNode.set(s.node, s.engine);
   return (id) => {
-    for (let at = graph.nodes[id]?.parent ?? null; at !== null; at = graph.nodes[at]?.parent ?? null) {
+    for (let at = getOwn(graph.nodes, id)?.parent ?? null; at !== null; at = getOwn(graph.nodes, at)?.parent ?? null) {
       const e = byNode.get(at);
       if (e !== undefined) return e;
     }

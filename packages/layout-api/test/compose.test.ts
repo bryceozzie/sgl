@@ -12,7 +12,7 @@ import {
   type Size,
 } from '@sgl/core';
 import { describe, expect, it } from 'vitest';
-import { composeInWorker, composeLayout, LayoutCache, layoutView, type LayoutPlan } from '../src/compose.js';
+import { composeInWorker, composeLayout, LayoutCache, layoutView, viewIndex, type LayoutPlan } from '../src/compose.js';
 import { conformanceContext, detachedEdges, runConformance, runHostSequence } from '../src/conformance.js';
 import {
   LAYOUT_API_VERSION,
@@ -54,6 +54,13 @@ interface Spec {
 const LEAF: Size = { w: 20, h: 10 };
 const LABEL: Size = { w: 12, h: 6 };
 
+/** `rec[key]` if `rec` has it as its own, so a node may be named `constructor`. */
+const ownOf = <T>(rec: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (rec !== undefined && Object.hasOwn(rec, key) ? rec[key] : undefined);
+/** `rec[key] = value` as an own property, so a node may be named `__proto__`. */
+const put = <T>(rec: Record<string, T>, key: string, value: T): void => {
+  Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+};
+
 function inputOf(spec: Spec): LayoutInput {
   const nodes: Record<string, GraphNode> = {};
   const parentOf = new Map<string, string>();
@@ -64,14 +71,14 @@ function inputOf(spec: Spec): LayoutInput {
   const labelSizes: Record<LabelId, Size> = {};
   const sizing: Record<NodeId, NodeSizing> = {};
   for (const id of all) {
-    const kids = spec.tree[id] ?? [];
+    const kids = ownOf(spec.tree, id) ?? [];
     const isHidden = hidden.has(id);
     const labelId = isHidden ? null : asLabelId(`l:${id}`);
     if (labelId !== null) {
       labels[labelId] = { id: labelId, owner: { kind: 'node', id: asNodeId(id) }, role: 'title', runs: [{ text: id }] };
       labelSizes[labelId] = LABEL;
     }
-    nodes[id] = {
+    put(nodes, id, {
       id: asNodeId(id),
       path: id.split('.'),
       parent: parentOf.has(id) ? asNodeId(parentOf.get(id)!) : null,
@@ -80,22 +87,25 @@ function inputOf(spec: Spec): LayoutInput {
       shape: 'rect',
       classes: [],
       labelId,
-      ports: (spec.ports?.[id] ?? []).map((p) => ({ id: p as PortId, side: 'east' as const })),
-      config: spec.config?.[id] ?? {},
+      ports: (ownOf(spec.ports, id) ?? []).map((p) => ({ id: p as PortId, side: 'east' as const })),
+      config: ownOf(spec.config, id) ?? {},
       hidden: isHidden,
       span: { from: id.length, to: id.length * 2 },
-    };
-    sizing[asNodeId(id)] =
+    });
+    put(
+      sizing,
+      id,
       kids.length > 0
         ? { intrinsic: LABEL, contentInset: [2, 3, 4, 5], padding: [10, 3, 4, 5] }
-        : { intrinsic: LEAF, contentInset: [1, 1, 1, 1], padding: [1, 1, 1, 1] };
+        : { intrinsic: LEAF, contentInset: [1, 1, 1, 1], padding: [1, 1, 1, 1] },
+    );
   }
   const roots = [...all].filter((id) => !parentOf.has(id));
   const order: NodeId[] = [];
   const walk = (id: string): void => {
     if (hidden.has(id)) return;
     order.push(asNodeId(id));
-    for (const k of spec.tree[id] ?? []) walk(k);
+    for (const k of ownOf(spec.tree, id) ?? []) walk(k);
   };
   for (const r of roots) walk(r);
   const edgeLabels = new Set(spec.edgeLabels ?? []);
@@ -1068,3 +1078,50 @@ describe('the per-box cache (DD-14 C32)', () => {
   });
 });
 
+describe('fix round 1 (perf/b8-cache), item 5: node ids that are Object.prototype keys', () => {
+  /** Box `b` (`b.x`) with edges to `constructor` and `__proto__`, at the top. */
+  const PROTO: Spec = { tree: { b: ['b.x'], constructor: [], ['__proto__']: [] }, edges: [['b.x', 'constructor'], ['b.x', '__proto__']] };
+  /** `layoutView` with and without the index, which must agree exactly. */
+  const views = (input: LayoutInput, scope: NodeId | null, boxes: ReadonlyMap<NodeId, Size> = new Map()): LayoutInput => {
+    const plain = layoutView(input, scope, boxes);
+    const indexed = layoutView(input, scope, boxes, viewIndex(input.graph));
+    expect(indexed).toStrictEqual(plain);
+    expect(Object.keys(indexed.graph.nodes)).toEqual(Object.keys(plain.graph.nodes));
+    return plain;
+  };
+
+  it("a box's view holds no edge to a node outside it named `constructor` or `__proto__`", () => {
+    const input = inputOf(PROTO);
+    expect(Object.keys(input.graph.nodes)).toEqual(['b', 'constructor', '__proto__', 'b.x']);
+    expect(views(input, n('b')).graph.edges).toEqual([]);
+    expect(views(input, null, new Map([[n('b'), { w: 30, h: 20 }]])).graph.edges).toEqual([]);
+  });
+
+  it('a view holds a node named `__proto__` as its own, in both paths, with its edges', () => {
+    const view = views(inputOf(PROTO), null);
+    expect(Object.getPrototypeOf(view.graph.nodes)).toBe(Object.prototype);
+    expect(Object.keys(view.graph.nodes).sort()).toEqual(['__proto__', 'b', 'b.x', 'constructor']);
+    expect(Object.hasOwn(view.sizing, '__proto__')).toBe(true);
+    expect(view.graph.order).toEqual(['b', 'b.x', 'constructor', '__proto__']);
+    expect(view.graph.edges.map((e) => e.id)).toEqual(['b.x>constructor', 'b.x>__proto__']);
+  });
+
+  it('a duplicate id in graph.order is kept once, at its first place, in both paths', () => {
+    const input = inputOf(BASIC);
+    const order = [...input.graph.order, n('b'), n('a')];
+    const view = views({ ...input, graph: { ...input.graph, order } }, null);
+    expect(view.graph.order).toEqual(input.graph.order);
+    expect(view.graph.meta.nodeCount).toBe(input.graph.order.length);
+  });
+
+  it('a plan that names `toString` or `constructor` when no node has that name is ignored; a box named `constructor` composes', async () => {
+    const root = column('t.root');
+    const box = column('t.box');
+    const result = await composeLayout(root, inputOf(BASIC), {}, plan(['toString', 't.box'], ['constructor', 't.box'], ['b', 't.box']), registry(root, box), ctx());
+    expect(Object.keys(result.nodes)).toEqual(inputOf(BASIC).graph.order);
+    const input = inputOf({ tree: { a: ['a.x'], constructor: ['constructor.x'] } });
+    const boxed = await composeLayout(root, input, {}, plan(['constructor', 't.box']), registry(root, box), ctx());
+    expect(box.calls).toEqual(['b', 'constructor']);
+    expect(Object.keys(boxed.nodes)).toEqual(input.graph.order);
+  });
+});
