@@ -2541,18 +2541,22 @@ way: `elk`'s declared `rank` hint and `grid`'s `span` are accepted and never rea
 **DD-15 branch 1, `feat/tidy-metrics`** (from `main` at `0787449`; not merged). Nothing user-visible, no
 golden changed, no dependency, no diagnostic code, no boot cost (`pnpm size` 181.14 kB gzipped against
 184 kB, and `tidiness` is in no app chunk: it lives in `@sgl/layout-api/conformance` beside the checks).
-`tidiness(input, result)` (G38) returns, per document: `edges`, `crossings` (proper intersections between
-segments of two edges; a shared end, a touch or a collinear overlap is not one), `bends` (interior route
-vertices) with `straight` and `straightShare`, `length`, `area` and `aspect` of `result.bounds`,
-`inversions` (G17's key against the along-rank order), `titleCrossings`, `hierarchyCrossings` and
-`throughLeaves` (F34). Eight tests on hand-built layouts with known answers, red against a stub first
+`tidiness(input, result, options)` (G38) returns, per document: `edges`, `crossings` (one per contact between
+two routes where one passes to the other side, so through a vertex or along a shared trunk counts; a shared
+end, a T-junction or a touch that returns is not one), `bends` (interior route vertices after repeated and
+redundant collinear points are dropped) with `straight` and `straightShare`, `length`, `area` and `aspect` of `result.bounds`,
+`inversions` (G17's key against the along-rank order, the rank axis from the root `direction` and siblings
+compared when they share a rank by start, centre or end edge), `titleCrossings`, `hierarchyCrossings` and
+`throughLeaves` (F34; an endpoint's descendants excluded). Fourteen tests on hand-built layouts with known answers, red first
 (`packages/layout-api/test/tidiness.test.ts`). `pnpm bench:tidy` (a `tidy` Vitest project, by name only;
 `packages/layout-elk/test/tidy-report.ts`) prints the measures per document for `elk`, `grid`, `fixed`,
 `tree` and `radial`. `elk.test.ts` ratchets crossings and bends per document over the 20 non-empty
 `CLEAN_DOCS`: **48 crossings, 338 bends** (`wildcards` 26 / 100, `wildcard-globs` 18 / 96, `wildcard-paths`
 4 / 64; `checkout` 4 bends with its `direction: right`); shown failing on a deliberate regression
 (`nodePlacement: 'NETWORK_SIMPLEX'`: 381 bends, 8 documents over their line) and reverted. Numbers
-(2026-12-01, static metrics; corpus = 20 documents, 158 edges):
+(2026-12-01, static metrics; corpus = 20 documents, 158 edges; re-run after fix round 1, which corrected
+the rank axis, vertex and trunk crossings, redundant bends and own-children leaves: every number below is
+unchanged, as no corpus layout has those shapes):
 
 | Engine | Corpus crossings | bends | straight | length | area | inversions | title / hierarchy / through leaf | n50 crossings, bends | n500 crossings, bends |
 |---|---|---|---|---|---|---|---|---|---|

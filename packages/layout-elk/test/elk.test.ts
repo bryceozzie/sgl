@@ -317,7 +317,7 @@ describe('elk tidiness ratchet (DD-15 §6.1, G38)', () => {
     for (const doc of CLEAN_DOCS) {
       const input = layoutInputFor(doc);
       const { result } = await runHostSequence(elkEngine, input, documentOptionsFor(doc), METRICS);
-      const t = tidiness(input, result);
+      const t = tidiness(input, result, documentOptionsFor(doc));
       seen.crossings += t.crossings;
       seen.bends += t.bends;
       const line = TIDINESS_CEILING[doc] ?? { crossings: 0, bends: 0 };

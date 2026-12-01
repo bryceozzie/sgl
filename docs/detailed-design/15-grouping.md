@@ -438,12 +438,17 @@ bookkeeping removed, as the adapter's goldens already are).
 **As built (`feat/tidy-metrics`).** `tidiness()` is in `conformance.ts` (so in `@sgl/layout-api/conformance`
 and in no app chunk) and returns `edges`, `crossings`, `bends`, `straight` (a count) and `straightShare`,
 `length`, `area`, `aspect`, `inversions`, `titleCrossings`, `hierarchyCrossings` and `throughLeaves`.
-Where it settles what the design left open: a *crossing* is a strict intersection (a shared end, a touch or
-a collinear overlap does not count; curves are sampled as `hierarchyCrossings` does); a *bend* is a joint
-between two route segments, collinear or not; `aspect` is 0 for empty bounds. `inversions` needs no
-direction: per level, siblings whose centres share a y (within 1 px) form a row ranked along x, else a
-column ranked along y, whichever pairs more. `throughLeaves` counts (edge, leaf) pairs, the leaf shrunk
-by 0.5 px, the edge's own ends excluded. It is a function of `(input, result)` only: the report line in
+Where it settles what the design left open: a *crossing* is counted once per contact between two routes
+(a point, or a stretch they share), when the first arrives on one side of the second and leaves on the other,
+the side taken against the second's own bend there; so a pass through another route's vertex or a swap
+along a shared trunk counts, while a shared end, a T-junction, or a touch that returns to the same side does
+not (curves are sampled as `hierarchyCrossings` does); a *bend* is a joint of the route after repeated points
+and redundant collinear points (sine within 1e-9, same heading) are dropped; `aspect` is 0 for empty bounds.
+`inversions` takes the rank axis from the engine's `direction` (the optional third argument, `down` when
+absent; `left` and `right` rank along x): siblings are compared when they share a rank, meaning their start
+edge, centre or end edge on the rank axis agree within 1 px (so siblings of different sizes meet), and only
+the root's direction is read. `throughLeaves` counts (edge, leaf) pairs, the leaf shrunk by 0.5 px, the
+edge's own ends and anything inside them excluded. It is a function of `(input, result, options)` only: the report line in
 the conformance run (G41-G46) is not added yet. `pnpm bench:tidy` is a `tidy` Vitest project
 (`packages/layout-elk/test/tidy-report.ts`) over `CLEAN_DOCS`, `n50` and `n500` for `elk`, `grid`, `fixed`,
 `tree` and `radial`. The `elk.test.ts` ratchet pins crossings and bends per document (never above the

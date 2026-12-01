@@ -576,9 +576,9 @@ function seeded(seed: number): () => number {
 export interface Tidiness {
   /** Visible edges that have a route. */
   readonly edges: number;
-  /** Proper intersections between segments of two different edges. */
+  /** Crossings between two different edges: a proper intersection, or a pass through a vertex or along a shared trunk that swaps sides. Shared ends are not. */
   readonly crossings: number;
-  /** Interior route vertices, summed over edges. */
+  /** Interior route vertices, summed over edges, after dropping repeated and redundant collinear points. */
   readonly bends: number;
   /** Edges with no bend, and their share of `edges` (1 when there are none). */
   readonly straight: number;
@@ -597,19 +597,28 @@ export interface Tidiness {
   readonly throughLeaves: number;
 }
 
+
 /**
  * DD-15 G38: the numbers a reviewer compares before a default changes.
- * Informative, never a gate; pure and deterministic. `inversions` infers each
- * level's rank axis from the result (siblings whose centres share a y are a
- * row, ranked along y; failing that, a column), so it needs no direction.
+ * Informative, never a gate; pure and deterministic. Bends and crossings are
+ * measured on cleaned routes (repeated points and redundant collinear points
+ * dropped). `options` are the engine's, as the host passes them: only
+ * `direction` is read, to find the rank axis for `inversions` (`down` when
+ * absent, the elk default; `left` and `right` rank along x).
  */
-export function tidiness(input: LayoutInput, result: LayoutResult): Tidiness {
+export function tidiness(input: LayoutInput, result: LayoutResult, options: Readonly<Record<string, unknown>> = {}): Tidiness {
   const { graph } = input;
-  const routes: { readonly id: EdgeId; readonly pts: Point[]; readonly bends: number }[] = [];
+  const routes: { readonly id: EdgeId; readonly pts: Point[]; readonly bends: number; readonly box: Rect }[] = [];
   for (const edge of graph.edges) {
     const layout = result.edges[edge.id];
     if (edge.hidden || layout === undefined) continue;
-    routes.push({ id: edge.id, pts: flatten(layout.start, layout.route), bends: Math.max(0, layout.route.length - 1) });
+    const vertices = tidyPoints([layout.start, ...layout.route.map((seg) => seg.to)]);
+    const pts = tidyPoints(flatten(layout.start, layout.route));
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    routes.push({ id: edge.id, pts, bends: Math.max(0, vertices.length - 2), box: { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y } });
   }
   let length = 0;
   let bends = 0;
@@ -621,7 +630,13 @@ export function tidiness(input: LayoutInput, result: LayoutResult): Tidiness {
   }
   let crossings = 0;
   for (let i = 0; i < routes.length; i += 1) {
-    for (let j = i + 1; j < routes.length; j += 1) crossings += polylineCrossings(routes[i]!.pts, routes[j]!.pts);
+    const a = routes[i]!;
+    for (let j = i + 1; j < routes.length; j += 1) {
+      const b = routes[j]!;
+      if (a.box.x > b.box.x + b.box.w + EPS || b.box.x > a.box.x + a.box.w + EPS) continue;
+      if (a.box.y > b.box.y + b.box.h + EPS || b.box.y > a.box.y + a.box.h + EPS) continue;
+      crossings += polylineCrossings(a.pts, b.pts);
+    }
   }
   const { w, h } = result.bounds;
   return {
@@ -633,51 +648,174 @@ export function tidiness(input: LayoutInput, result: LayoutResult): Tidiness {
     length,
     area: w * h,
     aspect: Math.min(w, h) > 0 ? Math.max(w, h) / Math.min(w, h) : 0,
-    inversions: siblingInversions(input, result),
+    inversions: siblingInversions(input, result, options['direction']),
     titleCrossings: titleCrossings(input, result).length,
     hierarchyCrossings: hierarchyCrossings(graph, result).length,
     throughLeaves: leafCrossings(graph, result, routes),
   };
 }
 
+/** Distances below this (pixels) are zero. */
+const EPS = 1e-6;
+/** Parameter differences below this are zero. */
+const EPS_S = 1e-7;
+
 const cross = (o: Point, a: Point, b: Point): number => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 
-/** Strict crossings between two polylines: a touch, a shared end or a
- *  collinear overlap is not one. */
-function polylineCrossings(p: readonly Point[], q: readonly Point[]): number {
-  let n = 0;
+/** Drop repeated points and interior points on the line through their
+ *  neighbours (cross product within 1e-9 of the unit product, same heading). */
+function tidyPoints(pts: readonly Point[]): Point[] {
+  const out: Point[] = [];
+  for (const p of pts) {
+    const last = out[out.length - 1];
+    if (last !== undefined && Math.hypot(p.x - last.x, p.y - last.y) <= EPS) continue;
+    out.push(p);
+    while (out.length >= 3) {
+      const a = out[out.length - 3]!;
+      const b = out[out.length - 2]!;
+      const c = out[out.length - 1]!;
+      const abx = b.x - a.x;
+      const aby = b.y - a.y;
+      const bcx = c.x - b.x;
+      const bcy = c.y - b.y;
+      const sin = (abx * bcy - aby * bcx) / (Math.hypot(abx, aby) * Math.hypot(bcx, bcy));
+      if (Math.abs(sin) <= 1e-9 && abx * bcx + aby * bcy > 0) out.splice(out.length - 2, 1);
+      else break;
+    }
+  }
+  return out;
+}
+
+/** Parameter intervals `[s0, s1]` (segment index plus fraction) of `p` that touch `q`: a point where a segment
+ *  of `p` meets one of `q` (proper, at a vertex or a T), or a stretch where they run together. Merged. */
+function contacts(p: readonly Point[], q: readonly Point[]): [number, number][] {
+  const found: [number, number][] = [];
   for (let i = 1; i < p.length; i += 1) {
     const a = p[i - 1]!;
     const b = p[i]!;
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
     for (let j = 1; j < q.length; j += 1) {
       const c = q[j - 1]!;
       const d = q[j]!;
-      const d1 = cross(a, b, c);
-      const d2 = cross(a, b, d);
-      const d3 = cross(c, d, a);
-      const d4 = cross(c, d, b);
-      if (((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9)) && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))) n += 1;
+      if (Math.max(a.x, b.x) + EPS < Math.min(c.x, d.x) || Math.max(c.x, d.x) + EPS < Math.min(a.x, b.x)) continue;
+      if (Math.max(a.y, b.y) + EPS < Math.min(c.y, d.y) || Math.max(c.y, d.y) + EPS < Math.min(a.y, b.y)) continue;
+      const dc = cross(a, b, c) / len;
+      const dd = cross(a, b, d) / len;
+      if (Math.abs(dc) <= EPS && Math.abs(dd) <= EPS) {
+        const ux = (b.x - a.x) / len;
+        const uy = (b.y - a.y) / len;
+        const tc = ((c.x - a.x) * ux + (c.y - a.y) * uy) / len;
+        const td = ((d.x - a.x) * ux + (d.y - a.y) * uy) / len;
+        const lo = Math.max(0, Math.min(tc, td));
+        const hi = Math.min(1, Math.max(tc, td));
+        if (lo <= hi + EPS / len) found.push([i - 1 + lo, i - 1 + Math.max(lo, hi)]);
+        continue;
+      }
+      if ((dc > EPS && dd > EPS) || (dc < -EPS && dd < -EPS)) continue;
+      const qlen = Math.hypot(d.x - c.x, d.y - c.y);
+      const da = cross(c, d, a) / qlen;
+      const db = cross(c, d, b) / qlen;
+      if ((da > EPS && db > EPS) || (da < -EPS && db < -EPS) || Math.abs(da - db) < 1e-12) continue;
+      const t = Math.min(1, Math.max(0, da / (da - db)));
+      found.push([i - 1 + t, i - 1 + t]);
     }
+  }
+  found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged: [number, number][] = [];
+  for (const f of found) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && f[0] <= last[1] + EPS_S) last[1] = Math.max(last[1], f[1]);
+    else merged.push([f[0], f[1]]);
+  }
+  return merged;
+}
+
+/** The point of `p` at parameter `s`, snapped to a vertex within `EPS` of one. */
+function locate(p: readonly Point[], s: number): { readonly at: Point; readonly vertex: number | null; readonly seg: number } {
+  const near = Math.round(s);
+  const nearLen = near < p.length - 1 ? Math.hypot(p[near + 1]!.x - p[near]!.x, p[near + 1]!.y - p[near]!.y) : Math.hypot(p[near]!.x - p[near - 1]!.x, p[near]!.y - p[near - 1]!.y);
+  if (Math.abs(s - near) * nearLen <= EPS) return { at: p[near]!, vertex: near, seg: Math.min(near, p.length - 2) };
+  const seg = Math.min(Math.floor(s), p.length - 2);
+  const t = s - seg;
+  const a = p[seg]!;
+  const b = p[seg + 1]!;
+  return { at: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }, vertex: null, seg };
+}
+
+const toward = (from: Point, to: Point): Point => ({ x: to.x - from.x, y: to.y - from.y });
+
+/** Which side of the polyline `q` (at the point `at` on it) the ray `ray` leaves on: +1 or -1 by the
+ *  travel direction of `q`, 0 where `q` ends, the ray lies along it, or `at` is not on it. */
+function sideOf(q: readonly Point[], at: Point, ray: Point | null): number {
+  if (ray === null) return 0;
+  let back: Point | null = null;
+  let fwd: Point | null = null;
+  const vertex = q.findIndex((v) => Math.hypot(v.x - at.x, v.y - at.y) <= EPS);
+  if (vertex >= 0) {
+    if (vertex === 0 || vertex === q.length - 1) return 0;
+    back = toward(q[vertex]!, q[vertex - 1]!);
+    fwd = toward(q[vertex]!, q[vertex + 1]!);
+  } else {
+    for (let j = 1; j < q.length; j += 1) {
+      const c = q[j - 1]!;
+      const d = q[j]!;
+      const len = Math.hypot(d.x - c.x, d.y - c.y);
+      const along = ((at.x - c.x) * (d.x - c.x) + (at.y - c.y) * (d.y - c.y)) / len;
+      if (Math.abs(cross(c, d, at)) / len <= EPS && along >= 0 && along <= len) {
+        back = toward(d, c);
+        fwd = toward(c, d);
+        break;
+      }
+    }
+  }
+  if (back === null || fwd === null) return 0;
+  const TWO_PI = 2 * Math.PI;
+  const rel = (v: Point): number => (((Math.atan2(v.y, v.x) - Math.atan2(fwd.y, fwd.x)) % TWO_PI) + TWO_PI) % TWO_PI;
+  const wedge = rel(back);
+  const r = rel(ray);
+  const tiny = 1e-9;
+  if (wedge < tiny || wedge > TWO_PI - tiny || r < tiny || r > TWO_PI - tiny || Math.abs(r - wedge) < tiny) return 0;
+  return r < wedge ? 1 : -1;
+}
+
+/**
+ * Crossings between two polylines, each counted once. Every place where `p`
+ * touches `q` (a point, or a stretch they share) is one contact; it is a
+ * crossing when `p` arrives on one side of `q` and leaves on the other, the
+ * side taken against `q`'s own bend at the contact's two ends. A contact at
+ * an end of `p` or of `q` (a shared node, an edge ending on a route) is not
+ * one, and neither is a touch that returns to the same side.
+ */
+function polylineCrossings(p: readonly Point[], q: readonly Point[]): number {
+  if (p.length < 2 || q.length < 2) return 0;
+  let n = 0;
+  for (const [s0, s1] of contacts(p, q)) {
+    const start = locate(p, s0);
+    const end = locate(p, s1);
+    if (start.vertex === 0 || end.vertex === p.length - 1) continue;
+    const back = start.vertex === null ? toward(start.at, p[start.seg]!) : toward(start.at, p[start.vertex - 1]!);
+    const fwd = end.vertex === null ? toward(end.at, p[end.seg + 1]!) : toward(end.at, p[end.vertex + 1]!);
+    if (sideOf(q, start.at, back) * sideOf(q, end.at, fwd) === -1) n += 1;
   }
   return n;
 }
 
-/** F34: (edge, leaf) pairs, the leaf shrunk by half a pixel and neither end. */
+/** F34: (edge, leaf) pairs, the leaf shrunk by half a pixel, neither end nor inside an end. */
 function leafCrossings(graph: SemanticGraph, result: LayoutResult, routes: readonly { readonly id: EdgeId; readonly pts: readonly Point[] }[]): number {
-  const leaves: { readonly id: NodeId; readonly box: Rect }[] = [];
+  const leaves: { readonly id: NodeId; readonly box: Rect; readonly lineage: ReadonlySet<NodeId> }[] = [];
   for (const id of graph.order) {
     const node = graph.nodes[id];
     const frame = result.nodes[id]?.frame;
     if (node === undefined || node.hidden || frame === undefined || node.children.some((c) => graph.nodes[c]?.hidden === false)) continue;
     const box = { x: frame.x + 0.5, y: frame.y + 0.5, w: frame.w - 1, h: frame.h - 1 };
-    if (box.w > 0 && box.h > 0) leaves.push({ id, box });
+    if (box.w > 0 && box.h > 0) leaves.push({ id, box, lineage: new Set(lineage(graph, id)) });
   }
   const ends = new Map(graph.edges.map((e) => [e.id, [e.from.node, e.to.node] as const]));
   let n = 0;
   for (const r of routes) {
     const [from, to] = ends.get(r.id)!;
     for (const leaf of leaves) {
-      if (leaf.id === from || leaf.id === to) continue;
+      if (leaf.lineage.has(from) || leaf.lineage.has(to)) continue;
       for (let i = 1; i < r.pts.length; i += 1) {
         if (segmentHitsRect(r.pts[i - 1]!, r.pts[i]!, leaf.box)) {
           n += 1;
@@ -689,39 +827,36 @@ function leafCrossings(graph: SemanticGraph, result: LayoutResult, routes: reado
   return n;
 }
 
-/** G17's key: `@order` (finite) first, then declaration order. */
-function siblingInversions(input: LayoutInput, result: LayoutResult): number {
+/**
+ * G17's key: `@order` (finite) first, then declaration order. Siblings are
+ * compared when they share a rank: on the rank axis (y for `down` and `up`,
+ * x for `left` and `right`) their start edge, centre or end edge agree within
+ * a pixel, so siblings of different sizes in one rank still meet.
+ */
+function siblingInversions(input: LayoutInput, result: LayoutResult, direction: unknown): number {
   const { graph } = input;
+  const ranksAlongX = direction === 'left' || direction === 'right';
   const levels: (readonly NodeId[])[] = [graph.rootChildren, ...graph.order.map((id) => graph.nodes[id]!.children)];
+  const near = (a: number, b: number): boolean => Math.abs(a - b) <= 1;
   let n = 0;
   for (const level of levels) {
-    const kids = level.flatMap((id, index) => {
+    const kids = level.flatMap((id) => {
       const node = graph.nodes[id];
       const frame = result.nodes[id]?.frame;
       if (node === undefined || node.hidden || frame === undefined) return [];
       const o = node.config['order'];
-      return [{ index, order: typeof o === 'number' && Number.isFinite(o) ? o : Number.POSITIVE_INFINITY, cx: frame.x + frame.w / 2, cy: frame.y + frame.h / 2 }];
+      const [start, size, along] = ranksAlongX ? [frame.x, frame.w, frame.y + frame.h / 2] : [frame.y, frame.h, frame.x + frame.w / 2];
+      return [{ order: typeof o === 'number' && Number.isFinite(o) ? o : Number.POSITIVE_INFINITY, start, centre: start + size / 2, end: start + size, along }];
     });
-    const sameY = (a: { cy: number }, b: { cy: number }): boolean => Math.abs(a.cy - b.cy) <= 1;
-    const sameX = (a: { cx: number }, b: { cx: number }): boolean => Math.abs(a.cx - b.cx) <= 1;
-    let rows = 0;
-    let columns = 0;
-    for (let i = 0; i < kids.length; i += 1) {
-      for (let j = i + 1; j < kids.length; j += 1) {
-        if (sameY(kids[i]!, kids[j]!)) rows += 1;
-        if (sameX(kids[i]!, kids[j]!)) columns += 1;
-      }
-    }
-    const byRow = rows >= columns;
     for (let i = 0; i < kids.length; i += 1) {
       for (let j = i + 1; j < kids.length; j += 1) {
         const a = kids[i]!;
         const b = kids[j]!;
-        if (!(byRow ? sameY(a, b) : sameX(a, b))) continue;
+        if (!(near(a.start, b.start) || near(a.centre, b.centre) || near(a.end, b.end))) continue;
         // `a` precedes `b` in declaration order; G17 puts the lower key first.
         const aFirst = a.order === b.order ? true : a.order < b.order;
-        const along = byRow ? a.cx - b.cx : a.cy - b.cy;
-        if (aFirst ? along > 0 : along < 0) n += 1;
+        const diff = a.along - b.along;
+        if (aFirst ? diff > 0 : diff < 0) n += 1;
       }
     }
   }

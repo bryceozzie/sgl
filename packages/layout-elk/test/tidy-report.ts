@@ -46,6 +46,7 @@ function sum(all: readonly Tidiness[]): Tidiness {
 
 it('prints tidiness() per document and engine', async () => {
   const corpus = [...CLEAN_DOCS].sort();
+  const failures: string[] = [];
   out(`columns: ${[...COLS, 'aspect'].join(' ')}`);
   for (const engine of ENGINES) {
     out();
@@ -59,14 +60,18 @@ it('prints tidiness() per document and engine', async () => {
         if (input.graph.meta.nodeCount === 0) continue;
         const options = engine === elkEngine ? documentOptionsFor(doc) : {};
         const { result } = await runHostSequence(engine, input, options, METRICS);
-        const t = tidiness(input, result);
+        const t = tidiness(input, result, options);
         if (!bench) measured.push(t);
         rows.push(row(doc, t));
       } catch (e) {
-        rows.push(row(doc, `error: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`));
+        const message = e instanceof Error ? e.message.split('\n')[0] : String(e);
+        rows.push(row(doc, `error: ${message}`));
+        if (engine === elkEngine) failures.push(`${doc}: ${message}`);
       }
     }
     for (const r of rows) out(r);
     if (measured.length > 0) out(row(`corpus total (${measured.length} docs)`, sum(measured)));
   }
+  // The other engines may legitimately refuse a document; elk, the default, may not.
+  if (failures.length > 0) throw new Error(`elk failed on ${failures.length} document(s):\n${failures.join('\n')}`);
 }, 600_000);
