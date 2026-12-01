@@ -2438,6 +2438,11 @@ shared with `reference`). Core **180.84 kB** of 184 (180 841 B), +586 B over `ma
 1.05 kB. Deviations are in DD-13 §13 branch 4: no `Pipeline.loadSource` (a pipeline per example),
 the whole entry in the drawer until the page exists, HD3 as a button. DD-08 §2, §12 and a new §16;
 DD-10 §2.
+**Fix round 1** (review findings): a throwing preview host or callback no longer stalls the queue;
+failed previews are not cached and the host is kept while a job runs; an example opened under
+another engine starts with that engine's default options; "Open as new document" is guarded while
+pending and reports when it cannot open; a stale heading focus is dropped; the first-visit flag is
+set once the drawer has mounted; search scoring is index-safe. Boot 181.84 kB of 184.
 
 **Load-sensitive tests hardened, `test/harden-timing`** (branched from `main`; tests and docs
 only, not merged). Tests that failed at load 8–19 on 4 cores and passed when quiet now measure what

@@ -878,6 +878,16 @@ Reviewable branches, in order. Each is one reviewer's work, and each passes the 
    - **The boot cost** is above §9's estimate because the lazy chunks read the registries, the
      pipeline and the worker host from the boot chunks, which must export them (the `grid` chunk
      +74 B of that).
+   - **Fix round 1** (review findings). A preview whose host or pipeline throws on creation is a
+     failed outcome and the queue moves on; one throwing `done` callback no longer skips the rest.
+     Failed outcomes (`svg: null`) are not cached, and the help host is not disposed while a job
+     runs (the 60 s timer re-arms). "Open as new document" under another engine starts from that
+     engine's default options, not the editor's; it is disabled while an open is pending, and says
+     so when the editor is not ready. A pending heading focus is dropped when the entry is not
+     found. The first-visit flag is written once the drawer has mounted (`markHelpShown`), so a
+     failed `help` chunk does not use up the first visit. Search scoring is index-safe where
+     lower-casing changes a string's length. Boot 181.84 kB of 184; `help` 6.72 kB, `help-*.css`
+     1.34 kB, `help-preview` 1.17 kB gzipped.
 5. **`feat/help-page`.**
    - The `#help` route and the page view, deep links, Back, print CSS, and the `#help/keys` and
      `#help/diagnostics` indexes.
