@@ -179,6 +179,41 @@ describe('help previews (DD-13 P24–P27)', () => {
     expect(hosts.probe().hosts).toBe(2);
   });
 
+  it('a createHost that throws is a failed outcome, not cached, and the queue moves on (fix round 1, item 1)', async () => {
+    const hosts = fakeHosts();
+    const clock = manualClock();
+    let calls = 0;
+    const previewer = createPreviewer({
+      measurer: new TestMeasurer(),
+      metrics: METRICS,
+      createHost: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('no worker');
+        return hosts.create();
+      },
+      schedule: clock.schedule,
+      engineSchemas: (id) => REGISTERED_ENGINES.find((e) => e.id === id),
+    });
+    const render = (r: PreviewRequest): Promise<PreviewOutcome> => new Promise((done) => previewer.render(r, done));
+    previewer.open();
+    const [bad, next] = await Promise.all([render(req('a#1', 'a\n')), render(req('b#1', 'b\n'))]);
+    expect(bad.svg).toBeNull();
+    expect(next.svg).not.toBeNull();
+  });
+
+  it('a throwing done callback does not skip the others or stall the queue (fix round 1, item 1)', async () => {
+    const { previewer, render } = setup();
+    previewer.open();
+    const seen: string[] = [];
+    previewer.render(req('a#1', 'a\n'), () => {
+      throw new Error('boom');
+    });
+    previewer.render(req('a#1', 'a\n'), () => seen.push('second'));
+    const after = await render(req('b#1', 'b\n'));
+    expect(seen).toEqual(['second']);
+    expect(after.svg).not.toBeNull();
+  });
+
   it('no host is made until the first preview', () => {
     const { previewer, hosts } = setup();
     previewer.open();

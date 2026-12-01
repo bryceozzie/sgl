@@ -85,6 +85,10 @@ interface Job {
   readonly waiting: Set<(outcome: PreviewOutcome) => void>;
 }
 
+function failedOutcome(req: PreviewRequest): PreviewOutcome {
+  return { svg: null, codes: [], engineId: req.engineId, themeId: req.themeId };
+}
+
 export function createPreviewer(deps: PreviewDeps): Previewer {
   const schedule = deps.schedule ?? defaultSchedule;
   const cache = new Map<string, PreviewOutcome>();
@@ -152,12 +156,32 @@ export function createPreviewer(deps: PreviewDeps): Previewer {
     const job = queue.shift();
     if (job === undefined) return;
     running = job;
-    void run(job).then((outcome) => {
-      running = null;
-      remember(job.cacheKey, outcome);
-      for (const done of job.waiting) done(outcome);
-      pump();
-    });
+    // A throw from making the host or the pipeline is a failed outcome like
+    // any other: the queue must not stall on it (fix round 1, item 1).
+    let ran: Promise<PreviewOutcome>;
+    try {
+      ran = run(job);
+    } catch {
+      ran = Promise.resolve(failedOutcome(job.req));
+    }
+    void ran.then(
+      (outcome) => settle(job, outcome),
+      () => settle(job, failedOutcome(job.req)),
+    );
+  }
+
+  function settle(job: Job, outcome: PreviewOutcome): void {
+    running = null;
+    remember(job.cacheKey, outcome);
+    // One throwing callback must not skip the rest, nor the next job.
+    for (const done of job.waiting) {
+      try {
+        done(outcome);
+      } catch {
+        // The caller's problem; the queue goes on.
+      }
+    }
+    pump();
   }
 
   return {
