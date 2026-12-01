@@ -859,7 +859,8 @@ describe('the per-box cache (DD-14 C32)', () => {
     const controller = new AbortController();
     const stopping = { ...box, calls: box.calls, layout: async (i: LayoutInput, x: LayoutContext) => { const r = await box.layout(i, x); controller.abort(); return r; } };
     for (let i = 0; i < 3; i += 1) await expect(composeLayout(root, b, {}, PLAN, registry(root, stopping), ctx(controller), fresh)).rejects.toThrow(/abort/i);
-    expect(fresh.size).toBe(3); // b@a and c are still there
+    // b@a and c are still there; b@b, finished after the abort, is not stored.
+    expect(fresh.size).toBe(2);
     const before = box.calls.length;
     await composeLayout(root, a, {}, PLAN, registry(root, box), ctx(), fresh);
     expect(box.calls.slice(before)).toEqual([]);
@@ -936,6 +937,26 @@ describe('the per-box cache (DD-14 C32)', () => {
     await composeInWorker(root, inputOf(TWO), {}, p, registry(root, box), ctx());
     await composeInWorker(root, inputOf(TWO), {}, p, registry(root, box), ctx());
     expect(box.calls).toEqual(['c', 'b']);
+  });
+
+  it('fix round 1, item 1: a result its engine gave once the request was aborted is not stored', async () => {
+    const root = column('t.root');
+    const base = column('t.box', { gap: 3 });
+    // Aborts its own request while laying out `b`, then gives a cheaper,
+    // valid result for an aborted request (no gap), as an engine may.
+    let stop: AbortController | null = new AbortController();
+    const degrading: LayoutEngine & { calls: (NodeId | null)[] } = {
+      ...base,
+      async layout(i, c) {
+        if (i.scope === n('b')) stop?.abort();
+        return base.layout(i, c.signal.aborted ? { ...c, options: { gap: 0 } } : c);
+      },
+    };
+    const cache = new LayoutCache();
+    await expect(composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, degrading), ctx(stop), cache)).rejects.toThrow(/abort/i);
+    stop = null;
+    expect(await both(root, degrading, inputOf(TWO), cache)).toEqual(['b']);
+    expect(await both(root, degrading, inputOf(TWO), cache)).toEqual([]);
   });
 });
 

@@ -219,7 +219,8 @@ type ScopeOutcome = { readonly ok: true; readonly result: LayoutResult; readonly
  *  not a failure: it propagates.
  *
  *  With a `cache` (DD-14 C32), a box whose key is cached is not laid out: its
- *  stored outcome is returned, a copy. Only a success is stored, and only
+ *  stored outcome is returned, a copy. Only a success is stored, only when
+ *  the request was not aborted by the time the box finished, and only
  *  when the engine did not call `ctx.random`, `ctx.measure.layoutRunsAsync` or
  *  `ctx.log`: its result is then a function of the key alone (a random draw
  *  would also depend on the draws before it in the request). */
@@ -268,7 +269,9 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
     invalid ||= code === 'SGL4002';
   });
   if (invalid) return { ok: false, detail: 'returned invalid geometry' };
-  if (pure) cache?.store(key, view, structuredClone(result), engine.capabilities.determinism);
+  // `ctx.signal` is an input the key does not hold: an engine may return a
+  // cheaper result once its request is aborted (fix round 1, item 1).
+  if (pure && !ctx.signal.aborted) cache?.store(key, view, structuredClone(result), engine.capabilities.determinism);
   return { ok: true, result, determinism: engine.capabilities.determinism };
 }
 
