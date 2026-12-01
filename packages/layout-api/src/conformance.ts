@@ -571,3 +571,32 @@ function seeded(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+/** G38's per-document numbers. */
+export interface Tidiness {
+  /** Visible edges that have a route. */
+  readonly edges: number;
+  /** Proper intersections between segments of two different edges. */
+  readonly crossings: number;
+  /** Interior route vertices, summed over edges. */
+  readonly bends: number;
+  /** Edges with no bend, and their share of `edges` (1 when there are none). */
+  readonly straight: number;
+  readonly straightShare: number;
+  /** Total route length (curves sampled). */
+  readonly length: number;
+  /** Of `result.bounds`. */
+  readonly area: number;
+  /** `max(w, h) / min(w, h)`; 0 when either side is 0. */
+  readonly aspect: number;
+  /** Pairs of siblings in one rank whose along-rank order contradicts G17's. */
+  readonly inversions: number;
+  readonly titleCrossings: number;
+  readonly hierarchyCrossings: number;
+  /** (edge, leaf) pairs where the route passes through a leaf that is neither end (F34). */
+  readonly throughLeaves: number;
+}
+
+export function tidiness(_input: LayoutInput, _result: LayoutResult): Tidiness {
+  return { edges: 0, crossings: 0, bends: 0, straight: 0, straightShare: 0, length: 0, area: 0, aspect: 0, inversions: 0, titleCrossings: 0, hierarchyCrossings: 0, throughLeaves: 0 };
+}
