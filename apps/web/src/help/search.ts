@@ -78,6 +78,18 @@ function wordEnd(text: string, i: number): boolean {
   return i === text.length || boundary(text, i);
 }
 
+/** `text` lower-cased one UTF-16 unit at a time, so the result has the same
+ *  length and `lower[j]` is `text[j]`'s (`'İ'.toLowerCase()` is two units). */
+function lowerSameLength(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i]!;
+    const l = c.toLowerCase();
+    out += l.length === 1 ? l : c;
+  }
+  return out;
+}
+
 /**
  * How well `query` (already normalised) matches `text`, or `null` when it
  * does not: some character of the query is missing, or out of order.
@@ -86,7 +98,7 @@ export function fieldScore(query: string, text: string): number | null {
   const n = query.length;
   const m = text.length;
   if (n === 0 || n > m) return null;
-  const lower = text.toLowerCase();
+  const lower = lowerSameLength(text);
   // best[j]: the best score for the query so far with its last character at j.
   let prev: number[] = new Array<number>(m).fill(-Infinity);
   for (let j = 0; j < m; j += 1) if (lower[j] === query[0]) prev[j] = 1 + (boundary(text, j) ? 3 : 0);

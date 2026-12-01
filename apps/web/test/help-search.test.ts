@@ -50,6 +50,8 @@ describe('help search (DD-13 P36)', () => {
     expect(ids('PIN')).toEqual(ids('pin'));
     expect(fieldScore('pin', 'pin')).not.toBeNull();
     expect(fieldScore('nip', 'pin')).toBeNull();
+    // `toLowerCase()` can change a string's length ("İ"): the match must stay index-safe (fix round 1, item 7).
+    expect(fieldScore('x', 'İx')).not.toBeNull();
     expect(ids('zzqqxx')).toEqual([]);
   });
 
