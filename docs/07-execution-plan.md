@@ -2468,6 +2468,36 @@ way: `elk`'s declared `rank` hint and `grid`'s `span` are accepted and never rea
 `tree`/`radial`; DD-14 C6 (as built) makes a parent hint on a boundary `SGL4010`, against C24
 (DD-15 §15).
 
+**DD-15 branch 1, `feat/tidy-metrics`** (from `main` at `0787449`; not merged). Nothing user-visible, no
+golden changed, no dependency, no diagnostic code, no boot cost (`pnpm size` 181.14 kB gzipped against
+184 kB, and `tidiness` is in no app chunk: it lives in `@sgl/layout-api/conformance` beside the checks).
+`tidiness(input, result)` (G38) returns, per document: `edges`, `crossings` (proper intersections between
+segments of two edges; a shared end, a touch or a collinear overlap is not one), `bends` (interior route
+vertices) with `straight` and `straightShare`, `length`, `area` and `aspect` of `result.bounds`,
+`inversions` (G17's key against the along-rank order), `titleCrossings`, `hierarchyCrossings` and
+`throughLeaves` (F34). Eight tests on hand-built layouts with known answers, red against a stub first
+(`packages/layout-api/test/tidiness.test.ts`). `pnpm bench:tidy` (a `tidy` Vitest project, by name only;
+`packages/layout-elk/test/tidy-report.ts`) prints the measures per document for `elk`, `grid`, `fixed`,
+`tree` and `radial`. `elk.test.ts` ratchets crossings and bends per document over the 20 non-empty
+`CLEAN_DOCS`: **48 crossings, 338 bends** (`wildcards` 26 / 100, `wildcard-globs` 18 / 96, `wildcard-paths`
+4 / 64; `checkout` 4 bends with its `direction: right`); shown failing on a deliberate regression
+(`nodePlacement: 'NETWORK_SIMPLEX'`: 381 bends, 8 documents over their line) and reverted. Numbers
+(2026-12-01, static metrics; corpus = 20 documents, 158 edges):
+
+| Engine | Corpus crossings | bends | straight | length | area | inversions | title / hierarchy / through leaf | n50 crossings, bends | n500 crossings, bends |
+|---|---|---|---|---|---|---|---|---|---|
+| `elk` | 48 | 338 | 54 | 67 678 | 7.58 M | 74 | 4 / 0 / 0 | 0, 0 | 0, 0 |
+| `grid` | 32 | 8 | 154 | 24 541 | 2.61 M | 0 | 3 / 16 / 82 | 1, 0 | 30, 0 |
+| `fixed` | 38 | 8 | 154 | 28 226 | 2.61 M | 0 | 7 / 13 / 75 | 2, 0 | 37, 0 |
+| `tree` | 160 | 71 | 104 | 28 523 | 5.32 M | 3 | 23 / 20 / 13 | 0, 45 | 0, 450 |
+| `radial` | 31 | 8 | 154 | 54 093 | 11.15 M | 6 | 10 / 19 / 28 | 0, 0 | 0, 0 |
+
+`n50` and `n500` are chains, so under `elk` they are straight and crossing-free (49 and 499 edges, length
+3 292 and 34 054, aspect 30 and 292); `grid` and `fixed` draw their edges straight through the grid's cells
+(2 and 28 hierarchy crossings, 25 and 291 through leaves at n50 and n500). The corpus `elk` row reproduces
+the spike's 48 crossings and 74 inversions (§6.2); its bends are 338 against the spike's 317 because the
+spike measured ELK's raw output and this measures the host-fallback result the app draws.
+
 ### 2.1 Open findings
 
 Things a review has found, confirmed against running code, and deliberately **not** fixed yet —

@@ -435,6 +435,22 @@ bookkeeping removed, as the adapter's goldens already are).
   down. *Tidiness is a set of numbers a reviewer can compare, not a feeling; the spike's numbers
   below are this report's first rows.*
 
+**As built (`feat/tidy-metrics`).** `tidiness()` is in `conformance.ts` (so in `@sgl/layout-api/conformance`
+and in no app chunk) and returns `edges`, `crossings`, `bends`, `straight` (a count) and `straightShare`,
+`length`, `area`, `aspect`, `inversions`, `titleCrossings`, `hierarchyCrossings` and `throughLeaves`.
+Where it settles what the design left open: a *crossing* is a strict intersection (a shared end, a touch or
+a collinear overlap does not count; curves are sampled as `hierarchyCrossings` does); a *bend* is a joint
+between two route segments, collinear or not; `aspect` is 0 for empty bounds. `inversions` needs no
+direction: per level, siblings whose centres share a y (within 1 px) form a row ranked along x, else a
+column ranked along y, whichever pairs more. `throughLeaves` counts (edge, leaf) pairs, the leaf shrunk
+by 0.5 px, the edge's own ends excluded. It is a function of `(input, result)` only: the report line in
+the conformance run (G41-G46) is not added yet. `pnpm bench:tidy` is a `tidy` Vitest project
+(`packages/layout-elk/test/tidy-report.ts`) over `CLEAN_DOCS`, `n50` and `n500` for `elk`, `grid`, `fixed`,
+`tree` and `radial`. The `elk.test.ts` ratchet pins crossings and bends per document (never above the
+line; the line is lowered by hand when they improve) over the 20 non-empty `CLEAN_DOCS` with each
+document's own root options, after the host fallbacks: 48 crossings and 338 bends (the spike's 317 bends
+were ELK's raw output). The numbers are in 07 §2.
+
 ### 6.2 What the spike measured
 
 The spike fed `layout-elk`'s 20 non-empty `input/` goldens (exactly what `toElkGraph` sends) to elkjs

@@ -597,6 +597,133 @@ export interface Tidiness {
   readonly throughLeaves: number;
 }
 
-export function tidiness(_input: LayoutInput, _result: LayoutResult): Tidiness {
-  return { edges: 0, crossings: 0, bends: 0, straight: 0, straightShare: 0, length: 0, area: 0, aspect: 0, inversions: 0, titleCrossings: 0, hierarchyCrossings: 0, throughLeaves: 0 };
+/**
+ * DD-15 G38: the numbers a reviewer compares before a default changes.
+ * Informative, never a gate; pure and deterministic. `inversions` infers each
+ * level's rank axis from the result (siblings whose centres share a y are a
+ * row, ranked along y; failing that, a column), so it needs no direction.
+ */
+export function tidiness(input: LayoutInput, result: LayoutResult): Tidiness {
+  const { graph } = input;
+  const routes: { readonly id: EdgeId; readonly pts: Point[]; readonly bends: number }[] = [];
+  for (const edge of graph.edges) {
+    const layout = result.edges[edge.id];
+    if (edge.hidden || layout === undefined) continue;
+    routes.push({ id: edge.id, pts: flatten(layout.start, layout.route), bends: Math.max(0, layout.route.length - 1) });
+  }
+  let length = 0;
+  let bends = 0;
+  let straight = 0;
+  for (const r of routes) {
+    bends += r.bends;
+    if (r.bends === 0) straight += 1;
+    for (let i = 1; i < r.pts.length; i += 1) length += Math.hypot(r.pts[i]!.x - r.pts[i - 1]!.x, r.pts[i]!.y - r.pts[i - 1]!.y);
+  }
+  let crossings = 0;
+  for (let i = 0; i < routes.length; i += 1) {
+    for (let j = i + 1; j < routes.length; j += 1) crossings += polylineCrossings(routes[i]!.pts, routes[j]!.pts);
+  }
+  const { w, h } = result.bounds;
+  return {
+    edges: routes.length,
+    crossings,
+    bends,
+    straight,
+    straightShare: routes.length === 0 ? 1 : straight / routes.length,
+    length,
+    area: w * h,
+    aspect: Math.min(w, h) > 0 ? Math.max(w, h) / Math.min(w, h) : 0,
+    inversions: siblingInversions(input, result),
+    titleCrossings: titleCrossings(input, result).length,
+    hierarchyCrossings: hierarchyCrossings(graph, result).length,
+    throughLeaves: leafCrossings(graph, result, routes),
+  };
+}
+
+const cross = (o: Point, a: Point, b: Point): number => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+/** Strict crossings between two polylines: a touch, a shared end or a
+ *  collinear overlap is not one. */
+function polylineCrossings(p: readonly Point[], q: readonly Point[]): number {
+  let n = 0;
+  for (let i = 1; i < p.length; i += 1) {
+    const a = p[i - 1]!;
+    const b = p[i]!;
+    for (let j = 1; j < q.length; j += 1) {
+      const c = q[j - 1]!;
+      const d = q[j]!;
+      const d1 = cross(a, b, c);
+      const d2 = cross(a, b, d);
+      const d3 = cross(c, d, a);
+      const d4 = cross(c, d, b);
+      if (((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9)) && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))) n += 1;
+    }
+  }
+  return n;
+}
+
+/** F34: (edge, leaf) pairs, the leaf shrunk by half a pixel and neither end. */
+function leafCrossings(graph: SemanticGraph, result: LayoutResult, routes: readonly { readonly id: EdgeId; readonly pts: readonly Point[] }[]): number {
+  const leaves: { readonly id: NodeId; readonly box: Rect }[] = [];
+  for (const id of graph.order) {
+    const node = graph.nodes[id];
+    const frame = result.nodes[id]?.frame;
+    if (node === undefined || node.hidden || frame === undefined || node.children.some((c) => graph.nodes[c]?.hidden === false)) continue;
+    const box = { x: frame.x + 0.5, y: frame.y + 0.5, w: frame.w - 1, h: frame.h - 1 };
+    if (box.w > 0 && box.h > 0) leaves.push({ id, box });
+  }
+  const ends = new Map(graph.edges.map((e) => [e.id, [e.from.node, e.to.node] as const]));
+  let n = 0;
+  for (const r of routes) {
+    const [from, to] = ends.get(r.id)!;
+    for (const leaf of leaves) {
+      if (leaf.id === from || leaf.id === to) continue;
+      for (let i = 1; i < r.pts.length; i += 1) {
+        if (segmentHitsRect(r.pts[i - 1]!, r.pts[i]!, leaf.box)) {
+          n += 1;
+          break;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+/** G17's key: `@order` (finite) first, then declaration order. */
+function siblingInversions(input: LayoutInput, result: LayoutResult): number {
+  const { graph } = input;
+  const levels: (readonly NodeId[])[] = [graph.rootChildren, ...graph.order.map((id) => graph.nodes[id]!.children)];
+  let n = 0;
+  for (const level of levels) {
+    const kids = level.flatMap((id, index) => {
+      const node = graph.nodes[id];
+      const frame = result.nodes[id]?.frame;
+      if (node === undefined || node.hidden || frame === undefined) return [];
+      const o = node.config['order'];
+      return [{ index, order: typeof o === 'number' && Number.isFinite(o) ? o : Number.POSITIVE_INFINITY, cx: frame.x + frame.w / 2, cy: frame.y + frame.h / 2 }];
+    });
+    const sameY = (a: { cy: number }, b: { cy: number }): boolean => Math.abs(a.cy - b.cy) <= 1;
+    const sameX = (a: { cx: number }, b: { cx: number }): boolean => Math.abs(a.cx - b.cx) <= 1;
+    let rows = 0;
+    let columns = 0;
+    for (let i = 0; i < kids.length; i += 1) {
+      for (let j = i + 1; j < kids.length; j += 1) {
+        if (sameY(kids[i]!, kids[j]!)) rows += 1;
+        if (sameX(kids[i]!, kids[j]!)) columns += 1;
+      }
+    }
+    const byRow = rows >= columns;
+    for (let i = 0; i < kids.length; i += 1) {
+      for (let j = i + 1; j < kids.length; j += 1) {
+        const a = kids[i]!;
+        const b = kids[j]!;
+        if (!(byRow ? sameY(a, b) : sameX(a, b))) continue;
+        // `a` precedes `b` in declaration order; G17 puts the lower key first.
+        const aFirst = a.order === b.order ? true : a.order < b.order;
+        const along = byRow ? a.cx - b.cx : a.cy - b.cy;
+        if (aFirst ? along > 0 : along < 0) n += 1;
+      }
+    }
+  }
+  return n;
 }

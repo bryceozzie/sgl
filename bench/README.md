@@ -152,3 +152,12 @@ three to eight times DD-14 §8.2's 2–5 ms guess: 200 of them take about 3 s,
 the whole pipeline's budget at 2 000 nodes (DD-09 §2), inside the 10 s
 timeout. DD-14 C49 names the remedy: the per-subtree cache
 (`perf/b8-cache`, C32), not a cap.
+
+## Tidiness (DD-15 §6.1)
+
+`pnpm bench:tidy` (a Node `tidy` Vitest project, `packages/layout-elk/test/tidy-report.ts`) prints
+`tidiness()` (`@sgl/layout-api/conformance`) for the 20 non-empty `CLEAN_DOCS`, `n50` and `n500` under
+`elk`, `grid`, `fixed`, `tree` and `radial`: crossings, bends, straight edges, length, area, aspect,
+sibling inversions, title and hierarchy crossings and edges through a leaf. Informative, never a
+gate; the numbers are recorded in `docs/07-execution-plan.md` §2, and `elk.test.ts` ratchets elk's
+crossings and bends.

@@ -12,7 +12,7 @@ import {
   type LayoutResult,
   type WorkerToHost,
 } from '@sgl/layout-api';
-import { conformanceContext, detachedEdges, hierarchyCrossings, runHostSequence, titleCrossings } from '@sgl/layout-api/conformance';
+import { conformanceContext, detachedEdges, hierarchyCrossings, runHostSequence, tidiness, titleCrossings } from '@sgl/layout-api/conformance';
 import { gridEngine } from '@sgl/layout-std';
 import { describe, expect, it } from 'vitest';
 import { CLEAN_DOCS } from '../../core/test/corpus-docs.js';
@@ -290,6 +290,43 @@ describe('the hierarchy-crossing warning (DD-06 §6.3, K4)', () => {
     console.warn(`[K4] containers-edges.sgl crossings: ${JSON.stringify(out)}`);
     expect(out).toEqual({ ORTHOGONAL: 0, POLYLINE: 0 });
   });
+});
+
+/** DD-15 G38's ratchet: crossings and bends per document of the 20 non-empty
+ *  `CLEAN_DOCS` (what the elk goldens and DD-15 §6.2 measure), as `elk` lays
+ *  them out today with each document's own root options and the host
+ *  fallbacks. Totals 48 crossings and 338 bends. They may only go down: a
+ *  worse number fails, a better one is a reason to lower the line here. */
+const TIDINESS_CEILING: Readonly<Record<string, { readonly crossings: number; readonly bends: number }>> = {
+  'chains.sgl': { crossings: 0, bends: 26 },
+  'checkout.sgl': { crossings: 0, bends: 4 },
+  'containers-edges.sgl': { crossings: 0, bends: 10 },
+  'forty-three-level.sgl': { crossings: 0, bends: 14 },
+  'nesting-3.sgl': { crossings: 0, bends: 12 },
+  'parallel-selfloop.sgl': { crossings: 0, bends: 6 },
+  'ports.sgl': { crossings: 0, bends: 6 },
+  'wildcard-globs.sgl': { crossings: 18, bends: 96 },
+  'wildcard-paths.sgl': { crossings: 4, bends: 64 },
+  'wildcards.sgl': { crossings: 26, bends: 100 },
+};
+
+describe('elk tidiness ratchet (DD-15 §6.1, G38)', () => {
+  it('crossings and bends per corpus document never rise above the recorded line', async () => {
+    const worse: string[] = [];
+    const seen = { crossings: 0, bends: 0 };
+    for (const doc of CLEAN_DOCS) {
+      const input = layoutInputFor(doc);
+      const { result } = await runHostSequence(elkEngine, input, documentOptionsFor(doc), METRICS);
+      const t = tidiness(input, result);
+      seen.crossings += t.crossings;
+      seen.bends += t.bends;
+      const line = TIDINESS_CEILING[doc] ?? { crossings: 0, bends: 0 };
+      if (t.crossings > line.crossings) worse.push(`${doc}: crossings ${t.crossings} > ${line.crossings}`);
+      if (t.bends > line.bends) worse.push(`${doc}: bends ${t.bends} > ${line.bends}`);
+    }
+    console.warn(`[G38] elk over CLEAN_DOCS: ${JSON.stringify(seen)}`);
+    expect(worse).toEqual([]);
+  }, 60_000);
 });
 
 describe('F16: routes round a container title, with the real ELK (DD-06 §6.2; F16 fix round 1)', () => {

@@ -26,6 +26,7 @@
     "test:watch": "pnpm generate:corpus && vitest --project unit --project browser",
     "test:e2e": "pnpm --filter @sgl/web exec playwright test --project=chromium",
     "bench:theme": "pnpm generate:corpus && vitest run --project bench",
+    "bench:tidy": "pnpm generate:corpus && vitest run --project tidy",
     "test:e2e:all-browsers": "pnpm --filter @sgl/web run test:e2e:all-browsers",
     "clean": "rimraf \"packages/*/dist\" \"apps/*/dist\" .tsbuild bench/render-fixtures.json bench/grid-fixture.json",
     "changeset": "changeset",

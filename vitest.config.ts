@@ -9,10 +9,19 @@ import { defineConfig } from 'vitest/config';
 // still arrive with the code that needs them. `pnpm test:unit` stays Node-only by
 // filtering to the `unit` project; `pnpm test` and `pnpm test:watch` name `unit`
 // and `browser`. The third project, `bench` (F9), runs only by name, through
-// `pnpm bench:theme`: a bare `vitest run` would run all three.
+// `pnpm bench:theme`; the fourth, `tidy` (DD-15 G38), likewise through
+// `pnpm bench:tidy`: a bare `vitest run` would run all four.
 export default defineConfig({
   test: {
     projects: [
+      {
+        // DD-15 G38: `pnpm bench:tidy`, by name only (never in `pnpm test`).
+        test: {
+          name: 'tidy',
+          environment: 'node',
+          include: ['packages/layout-elk/test/tidy-report.ts'],
+        },
+      },
       {
         test: {
           name: 'unit',
