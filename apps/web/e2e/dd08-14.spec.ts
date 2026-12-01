@@ -37,6 +37,9 @@ test.describe('DD-08 §14', () => {
     // `payments.api`, the example's own node: an edge from an undeclared
     // endpoint is an error, and a document with an error never renders.
     await page.keyboard.type('\ndb: "Database"\npayments.api -> db');
+    // F41: the text first, so a keystroke landing out of place (a document
+    // in error, which never renders) fails here and says so.
+    await expect.poll(() => editorText(page)).toMatch(/\ndb: "Database"\npayments\.api -> db$/);
     await waitForExactNodeCount(page, EXAMPLE_NODE_COUNT + 1);
 
     const transformAfter = await page.locator('.viewport').getAttribute('transform');
