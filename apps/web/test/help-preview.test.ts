@@ -199,6 +199,9 @@ describe('help previews (DD-13 P24–P27)', () => {
     const [bad, next] = await Promise.all([render(req('a#1', 'a\n')), render(req('b#1', 'b\n'))]);
     expect(bad.svg).toBeNull();
     expect(next.svg).not.toBeNull();
+    // The failure was not remembered: asking again tries again.
+    const again = await render(req('a#1', 'a\n'));
+    expect(again.svg).not.toBeNull();
   });
 
   it('a throwing done callback does not skip the others or stall the queue (fix round 1, item 1)', async () => {
@@ -212,6 +215,40 @@ describe('help previews (DD-13 P24–P27)', () => {
     const after = await render(req('b#1', 'b\n'));
     expect(seen).toEqual(['second']);
     expect(after.svg).not.toBeNull();
+  });
+
+  it('a failed outcome (timeout, host error) is not cached (fix round 1, item 2)', async () => {
+    const hosts = fakeHosts();
+    let failing = true;
+    const base = hosts.create;
+    const previewer = createPreviewer({
+      measurer: new TestMeasurer(),
+      metrics: METRICS,
+      createHost: () => {
+        const host = base();
+        return { ...host, run: (...args: Parameters<LayoutHost['run']>) => (failing ? Promise.reject(new Error('worker error')) : host.run(...args)), dispose: () => host.dispose() };
+      },
+      engineSchemas: (id) => REGISTERED_ENGINES.find((e) => e.id === id),
+    });
+    const render = (r: PreviewRequest): Promise<PreviewOutcome> => new Promise((done) => previewer.render(r, done));
+    previewer.open();
+    const first = await render(req('a#1', 'a\nb\n'));
+    expect(first.svg).toBeNull();
+    failing = false;
+    const second = await render(req('a#1', 'a\nb\n'));
+    expect(second.svg).not.toBeNull();
+  });
+
+  it('the host is not disposed while a job runs: the timer re-arms (fix round 1, item 2)', async () => {
+    const { previewer, hosts, clock, render } = setup();
+    previewer.open();
+    const pending = render(req('a#1', 'a\nb\n'));
+    previewer.close();
+    clock.advance(DISPOSE_AFTER_MS); // fires while the job is still running
+    expect(hosts.probe().disposed).toBe(0);
+    await pending;
+    clock.advance(DISPOSE_AFTER_MS);
+    expect(hosts.probe()).toMatchObject({ hosts: 1, disposed: 1 });
   });
 
   it('no host is made until the first preview', () => {

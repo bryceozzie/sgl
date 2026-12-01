@@ -172,7 +172,8 @@ export function createPreviewer(deps: PreviewDeps): Previewer {
 
   function settle(job: Job, outcome: PreviewOutcome): void {
     running = null;
-    remember(job.cacheKey, outcome);
+    // A failure (timeout, worker error, disposed host) is not a result to keep.
+    if (outcome.svg !== null) remember(job.cacheKey, outcome);
     // One throwing callback must not skip the rest, nor the next job.
     for (const done of job.waiting) {
       try {
@@ -213,8 +214,13 @@ export function createPreviewer(deps: PreviewDeps): Previewer {
     },
     close() {
       if (disposeTimer !== null) disposeTimer();
-      disposeTimer = schedule(() => {
+      disposeTimer = schedule(function fire() {
         disposeTimer = null;
+        // Never under a running job: look again in another minute.
+        if (running !== null) {
+          disposeTimer = schedule(fire, DISPOSE_AFTER_MS);
+          return;
+        }
         host?.dispose();
         host = null;
       }, DISPOSE_AFTER_MS);
