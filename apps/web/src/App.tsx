@@ -297,7 +297,10 @@ export function App({ boot }: { readonly boot: AppBoot }) {
   const helpDeps: HelpDeps = {
     ...app.helpDeps,
     openExample: async (source, engineId) => {
-      if (view === null) return false;
+      if (view === null) {
+        toasts.push("Couldn't open the example: the editor isn't ready yet. Try again in a moment.", 'error');
+        return false;
+      }
       const base = newRecord(source);
       // Another engine's options mean nothing to this one (fix round 1, item 3).
       return openRecord(view, { ...base, engineId, engineOptions: optionsForOpening(pipeline.engineId.peek(), base.engineOptions, engineId) }, true);

@@ -162,7 +162,7 @@ function Preview({ spec, engineId, deps, onOutcome }: { readonly spec: ExampleSp
   );
 }
 
-function Example({ spec, deps }: { readonly spec: ExampleSpec; readonly deps: HelpDeps }) {
+export function Example({ spec, deps }: { readonly spec: ExampleSpec; readonly deps: HelpDeps }) {
   const engineId = REGISTERED_ENGINES.find((e) => e.id === `sgl.${spec.engine ?? ''}`)?.id ?? DEFAULT_ENGINE_ID;
   const [outcome, setOutcome] = useState<PreviewOutcome | null>(null);
   const copy = (): void => {
@@ -174,6 +174,23 @@ function Example({ spec, deps }: { readonly spec: ExampleSpec; readonly deps: He
       failed();
     }
   };
+  // One open at a time: a second press while the first is pending would make a second document (fix round 1, item 4).
+  const [opening, setOpening] = useState(false);
+  const openingNow = useRef(false);
+  const openAsNew = (): void => {
+    if (openingNow.current) return;
+    openingNow.current = true;
+    setOpening(true);
+    deps.openExample(spec.source, engineId).then(
+      (opened) => {
+        if (opened) deps.toasts.push('Opened the example as a new document. Your previous document is in Documents.');
+      },
+      () => void deps.toasts.push("Couldn't open the example as a new document.", 'error'),
+    ).finally(() => {
+      openingNow.current = false;
+      setOpening(false);
+    });
+  };
   const codes = outcome?.codes ?? [];
   return (
     <figure class="help-example" data-example={spec.id}>
@@ -182,11 +199,7 @@ function Example({ spec, deps }: { readonly spec: ExampleSpec; readonly deps: He
         <button type="button" class="help-copy" onClick={copy}>
           Copy
         </button>
-        <button
-          type="button"
-          class="help-open"
-          onClick={() => void deps.openExample(spec.source, engineId).then((opened) => opened && deps.toasts.push('Opened the example as a new document. Your previous document is in Documents.'))}
-        >
+        <button type="button" class="help-open" disabled={opening} onClick={openAsNew}>
           Open as new document
         </button>
       </div>
