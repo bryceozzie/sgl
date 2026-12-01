@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
-import { EXAMPLE_NODE_COUNT, openFile, renderedSvg, saveAs, storedOpenDocument, toastMessages, waitForExactNodeCount, waitForNodeCount } from './helpers.js';
+import { EXAMPLE_NODE_COUNT, openFile, renderedSvg, saveAs, storedOpenDocument, toastMessages, uninstalled, waitForExactNodeCount, waitForNodeCount } from './helpers.js';
 
 /**
  * D2 (DD-07 §9, DD-08 §7; human decision 2026-09-25): Save ▾ SVG and Copy SVG
@@ -160,10 +160,13 @@ test('loaded as an <img>, the exported SVG draws its text in Inter; without the 
   expect(faces(saved).length).toBeGreaterThan(0);
 
   const embedded = await inkWidthAsImage(page, saved);
-  // Within a pixel: antialiasing at 4× and the glyph box's rounding.
-  expect(Math.abs(embedded.ink - embedded.inter), JSON.stringify(embedded)).toBeLessThanOrEqual(1);
+  // Within two pixels: antialiasing at 4×, the glyph box's rounding, and the
+  // ~0.6% by which Chromium 1243 lays an SVG image's text out wider than canvas
+  // `measureText` (1.06 px over this 180 px run; the PNG test's 3 px over 500).
+  // A fallback face misses by far more (checked below).
+  expect(Math.abs(embedded.ink - embedded.inter), JSON.stringify(embedded)).toBeLessThanOrEqual(2);
 
-  const bare = await inkWidthAsImage(page, withoutFaces(saved));
+  const bare = await inkWidthAsImage(page, await uninstalled(page, withoutFaces(saved)));
   expect(Math.abs(bare.ink - bare.inter), JSON.stringify(bare)).toBeGreaterThan(3);
 });
 
@@ -247,8 +250,9 @@ test('rich labels: Save ▾ SVG embeds exactly the faces each run uses, and an <
     expect(embedded[0]!.bytes.equals(shippedFile(c.face[3])), c.mark).toBe(true);
 
     const drawn = await runInkAsImage(page, saved, c.font);
-    expect(Math.abs(drawn.ink - drawn.face), `${c.mark} ${JSON.stringify(drawn)}`).toBeLessThanOrEqual(1);
-    const bare = await runInkAsImage(page, withoutFaces(saved), c.font);
+    // Two pixels, as above: Chromium 1243's ~0.6% layout difference (1.37 px here).
+    expect(Math.abs(drawn.ink - drawn.face), `${c.mark} ${JSON.stringify(drawn)}`).toBeLessThanOrEqual(2);
+    const bare = await runInkAsImage(page, await uninstalled(page, withoutFaces(saved)), c.font);
     expect(Math.abs(bare.ink - bare.face), `${c.mark} without faces ${JSON.stringify(bare)}`).toBeGreaterThan(3);
   }
 
