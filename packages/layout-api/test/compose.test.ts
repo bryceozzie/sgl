@@ -12,7 +12,7 @@ import {
   type Size,
 } from '@sgl/core';
 import { describe, expect, it } from 'vitest';
-import { composeInWorker, composeLayout, LayoutCache, layoutView, viewIndex, type LayoutPlan } from '../src/compose.js';
+import { boundaryPort, composeInWorker, composeLayout, LayoutCache, legEnd, layoutView, spreadPorts, viewIndex, type BoundaryEnd, type LayoutPlan } from '../src/compose.js';
 import { conformanceContext, detachedEdges, runConformance, runHostSequence } from '../src/conformance.js';
 import {
   LAYOUT_API_VERSION,
@@ -24,6 +24,7 @@ import {
   type LayoutResult,
   type NodeLayout,
   type NodeSizing,
+  type PortPosition,
   type ResolvedThemeMetricsView,
 } from '../src/contract.js';
 import { engineNotes } from '../src/host.js';
@@ -195,16 +196,24 @@ function column(id: string, opts: ColumnOptions = {}): LayoutEngine & { calls: (
       };
       const place = (ids: readonly NodeId[], x0: number, y0: number): void => {
         let y = y0;
-        for (const nid of ids) {
+        for (const nid of ctx.options['reverse'] === true ? [...ids].reverse() : ids) {
           const n = graph.nodes[nid]!;
           if (n.hidden) continue;
           const size = sizeOf(nid);
           const frame = { x: x0, y, w: size.w, h: size.h };
           const kids = n.children.filter((k) => graph.nodes[k]?.hidden === false);
           const s = sizing[nid]!;
+          // A port the host positioned (DD-14 C17) goes there; any other on
+          // the east side, evenly.
+          const at = input.portPositions !== undefined && Object.hasOwn(input.portPositions, nid) ? input.portPositions[nid] : undefined;
           const ports =
             opts.ports === true && n.ports.length > 0
-              ? Object.fromEntries(n.ports.map((p, i) => [p.id, { point: { x: frame.x + frame.w, y: frame.y + ((i + 1) * frame.h) / (n.ports.length + 1) }, normal: { x: 1, y: 0 } }]))
+              ? Object.fromEntries(
+                  n.ports.map((p, i) => [
+                    p.id,
+                    at?.[p.id] !== undefined ? positioned(frame, at[p.id]!) : { point: { x: frame.x + frame.w, y: frame.y + ((i + 1) * frame.h) / (n.ports.length + 1) }, normal: { x: 1, y: 0 } },
+                  ]),
+                )
               : undefined;
           out[nid] = {
             frame,
@@ -224,8 +233,9 @@ function column(id: string, opts: ColumnOptions = {}): LayoutEngine & { calls: (
           const a = out[e.from.node]?.frame;
           const b = out[e.to.node]?.frame;
           if (a === undefined || b === undefined || e.from.node === e.to.node) continue;
-          const start = { x: a.x + a.w / 2, y: a.y + a.h };
-          const end = { x: b.x + b.w / 2, y: b.y };
+          // From and to a named port's point; else bottom centre to top centre.
+          const start = (e.from.port === undefined ? undefined : out[e.from.node]?.ports?.[e.from.port]?.point) ?? { x: a.x + a.w / 2, y: a.y + a.h };
+          const end = (e.to.port === undefined ? undefined : out[e.to.node]?.ports?.[e.to.port]?.point) ?? { x: b.x + b.w / 2, y: b.y };
           const mid = { x: start.x, y: (start.y + end.y) / 2 };
           edges[e.id] = { start, end, route: [{ t: 'L', to: mid }, { t: 'L', to: end }] };
         }
@@ -233,6 +243,14 @@ function column(id: string, opts: ColumnOptions = {}): LayoutEngine & { calls: (
       return { bounds: { x: 0, y: 0, w: 0, h: 0 }, nodes: out, edges, labels: [] };
     },
   };
+}
+
+/** A port at `offset` along `side` of `frame`, with its outward normal. */
+function positioned(frame: { x: number; y: number; w: number; h: number }, { side, offset }: PortPosition): { point: { x: number; y: number }; normal: { x: number; y: number } } {
+  if (side === 'north') return { point: { x: frame.x + offset, y: frame.y }, normal: { x: 0, y: -1 } };
+  if (side === 'south') return { point: { x: frame.x + offset, y: frame.y + frame.h }, normal: { x: 0, y: 1 } };
+  if (side === 'west') return { point: { x: frame.x, y: frame.y + offset }, normal: { x: -1, y: 0 } };
+  return { point: { x: frame.x + frame.w, y: frame.y + offset }, normal: { x: 1, y: 0 } };
 }
 
 function failing(id: string, how: 'throw' | 'shape' | 'missing' | 'abort'): LayoutEngine & { calls: number } {
@@ -708,6 +726,300 @@ describe('fix round 1', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Boundary ports and legs (DD-14 C16–C22, `feat/b8-ports`).
+// ---------------------------------------------------------------------------
+
+describe('the port rule (DD-14 C16)', () => {
+  /** A 100 × 80 box; its endpoint `v` at (40, 30), 20 × 10, centre (50, 35). */
+  const SIZE: Size = { w: 100, h: 80 };
+  const V = { x: 40, y: 30, w: 20, h: 10 };
+  const end = (over: Partial<BoundaryEnd> = {}): BoundaryEnd => ({ shape: 'rect', frame: V, flow: 'north', obstacles: [], ...over });
+
+  it("puts the port where `v`'s centre projects onto the flow side, on each side", () => {
+    expect(boundaryPort(SIZE, end({ flow: 'north' }))).toEqual({ side: 'north', offset: 50 });
+    expect(boundaryPort(SIZE, end({ flow: 'south' }))).toEqual({ side: 'south', offset: 50 });
+    expect(boundaryPort(SIZE, end({ flow: 'west' }))).toEqual({ side: 'west', offset: 35 });
+    expect(boundaryPort(SIZE, end({ flow: 'east' }))).toEqual({ side: 'east', offset: 35 });
+  });
+
+  it('clamps the point to at least 8 px from either corner (the middle of a side shorter than 16 px)', () => {
+    expect(boundaryPort(SIZE, end({ frame: { x: 1, y: 30, w: 6, h: 10 } }))).toEqual({ side: 'north', offset: 8 });
+    expect(boundaryPort(SIZE, end({ frame: { x: 94, y: 30, w: 6, h: 10 } }))).toEqual({ side: 'north', offset: 92 });
+    expect(boundaryPort({ w: 12, h: 80 }, end({ frame: { x: 1, y: 30, w: 2, h: 10 } }))).toEqual({ side: 'north', offset: 6 });
+  });
+
+  it('a leg blocked by another frame tries the other sides, nearest to `v` first, ties north, east, south, west', () => {
+    // Above `v`: north is blocked. South, west and east are all 40 px away: east first.
+    const above = { x: 40, y: 5, w: 20, h: 10 };
+    expect(boundaryPort(SIZE, end({ obstacles: [above] }))).toEqual({ side: 'east', offset: 35 });
+    // East blocked too: south (40) before west (40).
+    expect(boundaryPort(SIZE, end({ obstacles: [above, { x: 70, y: 30, w: 10, h: 10 }] }))).toEqual({ side: 'south', offset: 50 });
+    // `v` near the west side: west (5) comes first.
+    expect(boundaryPort(SIZE, end({ frame: { x: 5, y: 30, w: 20, h: 10 }, obstacles: [{ x: 5, y: 5, w: 20, h: 10 }] }))).toEqual({ side: 'west', offset: 35 });
+  });
+
+  it("the box's title blocks a leg as a frame does; touching is not crossing (frames shrunk 0.5 px)", () => {
+    expect(boundaryPort(SIZE, end({ obstacles: [{ x: 5, y: 2, w: 60, h: 12 }] }))).toEqual({ side: 'east', offset: 35 });
+    // A frame whose right edge is the leg's line, x = 50.
+    expect(boundaryPort(SIZE, end({ obstacles: [{ x: 30, y: 5, w: 20, h: 10 }] }))).toEqual({ side: 'north', offset: 50 });
+  });
+
+  it('with every side blocked, the preferred side', () => {
+    const ring = [
+      { x: 40, y: 5, w: 20, h: 10 },
+      { x: 40, y: 60, w: 20, h: 10 },
+      { x: 10, y: 30, w: 10, h: 10 },
+      { x: 70, y: 30, w: 10, h: 10 },
+    ];
+    expect(boundaryPort(SIZE, end({ flow: 'south', obstacles: ring }))).toEqual({ side: 'south', offset: 50 });
+  });
+
+  it("a named port of `v` gives the side, and the point is the port's projection; it is kept even when blocked", () => {
+    const port = { point: { x: 60, y: 33 }, side: 'east' as const };
+    expect(boundaryPort(SIZE, end({ port }))).toEqual({ side: 'east', offset: 33 });
+    expect(boundaryPort(SIZE, end({ port, obstacles: [{ x: 70, y: 25, w: 10, h: 20 }] }))).toEqual({ side: 'east', offset: 33 });
+  });
+
+  it('spreads ports on one side closer than 8 px to 8 px apart, by offset then in edge order; others are untouched', () => {
+    const at = (side: PortPosition['side'], offset: number): PortPosition => ({ side, offset });
+    expect(spreadPorts(SIZE, [at('north', 50), at('north', 52), at('north', 50), at('east', 35), at('north', 70)])).toEqual([
+      at('north', 50),
+      at('north', 66),
+      at('north', 58),
+      at('east', 35),
+      at('north', 74),
+    ]);
+    // Pushed past the far end: moved back, at most 8 px from the corner.
+    expect(spreadPorts({ w: 30, h: 80 }, [at('north', 15), at('north', 15), at('north', 15)])).toEqual([at('north', 6), at('north', 14), at('north', 22)]);
+  });
+
+  it("the leg is perpendicular to the side, to `v`'s shape; the centre ray when off `v`'s extent or for a round shape; a named port's point", () => {
+    expect(legEnd('rect', V, undefined, { x: 45, y: 0 }, 'north')).toEqual({ x: 45, y: 30 });
+    expect(legEnd('round', V, undefined, { x: 45, y: 80 }, 'south')).toEqual({ x: 45, y: 40 });
+    expect(legEnd('cylinder', V, undefined, { x: 0, y: 32 }, 'west')).toEqual({ x: 40, y: 32 });
+    expect(legEnd('rect', V, undefined, { x: 100, y: 38 }, 'east')).toEqual({ x: 60, y: 38 });
+    // Off `v`'s extent: the shape's anchor towards the point.
+    const off = legEnd('rect', V, undefined, { x: 80, y: 0 }, 'north');
+    expect(off.y).toBe(30);
+    expect(off.x).toBeCloseTo(50 + (30 * 5) / 35, 12);
+    // An ellipse: its anchor, exact on the axis.
+    expect(legEnd('ellipse', V, undefined, { x: 50, y: 0 }, 'north')).toEqual({ x: 50, y: 30 });
+    expect(legEnd('rect', V, { x: 60, y: 33 }, { x: 100, y: 33 }, 'east')).toEqual({ x: 60, y: 33 });
+  });
+});
+
+describe('edges across a boundary under an engine that routes and has ports (DD-14 C14–C22)', () => {
+  /** Wraps `engine` so each view it is given is kept. */
+  const seeing = <E extends LayoutEngine>(engine: E): E & { views: LayoutInput[] } => {
+    const views: LayoutInput[] = [];
+    return Object.assign(Object.create(engine) as E, {
+      views,
+      async layout(i: LayoutInput, c: LayoutContext) {
+        views.push(i);
+        return engine.layout(i, c);
+      },
+    });
+  };
+  const RIGHT = { direction: 'right' };
+  const edge = (r: LayoutResult, id: string): EdgeLayout => r.edges[asEdgeId(id)]!;
+  const points = (e: EdgeLayout) => [e.start, ...e.route.map((s) => s.to)];
+
+  it('the parent routes the lifted edge to a fixed port on the box; the host joins a straight leg, with the arrow at the real end only', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const box = column('t.box');
+    const input = inputOf({ tree: { a: [], b: ['b.x'], c: [] }, edges: [['a', 'b.x', 'in']] });
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, box), ctx());
+    // The root saw `a -> b`, at a port on `b`'s west side (direction right,
+    // entering) level with `b.x`'s centre: `b` is 28 × 24, `b.x` at (5, 10).
+    const view = root.views[0]!;
+    const lifted = view.graph.edges.find((e) => e.id === 'in')!;
+    expect(lifted).toMatchObject({ from: { node: 'a' }, to: { node: 'b', port: '#0' }, directed: 'none' });
+    expect(view.graph.nodes[n('b')]!.ports).toEqual([{ id: '#0', side: 'west' }]);
+    expect(view.portPositions).toEqual({ b: { '#0': { side: 'west', offset: 15 } } });
+    // `b` at (0, 20): the port at (0, 35). The leg runs east to `b.x`'s west
+    // side, (5, 35), and only that end is reserved (clamped to leave 1 px).
+    expect(r.nodes[n('b.x')]!.frame).toEqual({ x: 5, y: 30, w: 20, h: 10 });
+    expect(points(edge(r, 'in'))).toEqual([
+      { x: 10, y: 10 },
+      { x: 10, y: 22.5 },
+      { x: 0, y: 35 },
+      { x: 1, y: 35 },
+    ]);
+    expect(edge(r, 'in')).toMatchObject({ endNormal: { x: 1, y: 0 }, startNormal: { x: 0, y: -1 } });
+    // The boundary port is the host's: it is not in the result.
+    expect(r.nodes[n('b')]!.ports).toBeUndefined();
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it("the title blocks a leg: under `down`, `b.x`'s north leg crosses `b`'s title, so the port is on the nearest clear side", async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, edges: [['a', 'b.x', 'in']] });
+    await composeLayout(root, input, {}, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    // North 10 px from `b.x`, east 3, south 4, west 5: east.
+    expect(root.views[0]!.portPositions).toEqual({ b: { '#0': { side: 'east', offset: 15 } } });
+  });
+
+  it('leaving a box, and `<->`: a leg at the lifted end, the arrows at both real ends', async () => {
+    const root = column('t.root', { routes: true, ports: true });
+    const base = inputOf({ tree: { a: [], b: ['b.x'], c: [] }, edges: [['b.x', 'c', 'out']] });
+    const input: LayoutInput = { ...base, graph: { ...base.graph, edges: base.graph.edges.map((e) => ({ ...e, directed: 'both' as const })) } };
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    // East port at (28, 35); the route to `c`'s top centre (10, 54); the leg
+    // from `b.x`'s east side (25, 35), reserved there (clamped) and at `c`.
+    const e = edge(r, 'out');
+    expect(points(e).slice(0, 3)).toEqual([
+      { x: 27, y: 35 },
+      { x: 28, y: 35 },
+      { x: 28, y: 44.5 },
+    ]);
+    // The head: 8 px back from (10, 54) along the route's last segment.
+    const along = Math.hypot(18, 9.5);
+    expect(e.end.x).toBeCloseTo(10 + (18 * 8) / along, 12);
+    expect(e.end.y).toBeCloseTo(54 - (9.5 * 8) / along, 12);
+    expect(e.startNormal).toEqual({ x: -1, y: 0 });
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it('from one box to another: a leg at each end; an edge to a box itself is lifted at the other end only', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { p: ['p.x'], q: ['q.y'] }, edges: [['p.x', 'q.y', 'pq'], ['p.x', 'q', 'pbox']] });
+    const r = await composeLayout(root, input, {}, plan(['p', 't.box'], ['q', 't.box']), registry(root, column('t.box')), ctx());
+    const view = root.views[0]!;
+    expect(view.graph.edges.map((e) => [e.id, e.from, e.to])).toEqual([
+      ['pq', { node: 'p', port: '#0' }, { node: 'q', port: '#0' }],
+      ['pbox', { node: 'p', port: '#1' }, { node: 'q', port: '#1' }],
+    ]);
+    // Both leave `p.x` by `p`'s south side (`down`), level with its centre,
+    // 15: spread to 8 apart and moved back within 8 px of the corner, 12
+    // and 20. `q.y`'s north leg crosses `q`'s title: east, the nearest.
+    // `p.x -> q` ends on `q` itself, at a port in the middle of its north side.
+    expect(view.portPositions).toEqual({ p: { '#0': { side: 'south', offset: 12 }, '#1': { side: 'south', offset: 20 } }, q: { '#0': { side: 'east', offset: 15 }, '#1': { side: 'north', offset: 14 } } });
+    const pq = points(edge(r, 'pq'));
+    const p = r.nodes[n('p')]!.frame;
+    const q = r.nodes[n('q')]!.frame;
+    expect(pq.slice(0, 2)).toEqual([
+      { x: 12, y: p.y + 20 },
+      { x: 12, y: p.y + 24 },
+    ]);
+    expect(pq.slice(-2)).toEqual([
+      { x: q.x + 28, y: q.y + 15 },
+      { x: q.x + 27, y: q.y + 15 },
+    ]);
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it("every other edge end on a box with boundary ports gets one too, in the middle of the flow side, with no leg (ELK puts a portless end on a FIXED_POS node's corner)", async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], b: ['b.x'], c: [] }, edges: [['a', 'b.x', 'in'], ['a', 'b', 'whole'], ['b', 'c', 'out'], ['b', 'b', 'loop']] });
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    const view = root.views[0]!;
+    expect(view.graph.edges.map((e) => [e.id, e.from, e.to, e.directed])).toEqual([
+      ['in', { node: 'a' }, { node: 'b', port: '#0' }, 'none'],
+      ['whole', { node: 'a' }, { node: 'b', port: '#1' }, 'none'],
+      ['out', { node: 'b', port: '#2' }, { node: 'c' }, 'none'],
+      // A self-loop keeps its ends: the host draws it if the engine's is short.
+      ['loop', { node: 'b' }, { node: 'b' }, 'forward'],
+    ]);
+    // `b` is 28 x 24: `whole` at 12 on the west side, `in` at 15 (`b.x`'s centre),
+    // spread in that order and kept 8 px from the corner; `out` at 12 on the east.
+    expect(view.portPositions).toEqual({ b: { '#0': { side: 'west', offset: 16 }, '#1': { side: 'west', offset: 8 }, '#2': { side: 'east', offset: 12 } } });
+    // No leg: each route ends at its port, on `b`'s frame, the arrow reserved there.
+    const b = r.nodes[n('b')]!.frame;
+    const whole = edge(r, 'whole');
+    expect(Math.hypot(whole.end.x - b.x, whole.end.y - (b.y + 8))).toBeCloseTo(8, 9);
+    expect(edge(r, 'out').start).toEqual({ x: b.x + 28, y: b.y + 12 });
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it('ports on one side closer than 8 px are spread 8 px apart, in edge order, and kept 8 px from the corner', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], c: [], b: ['b.x'] }, edges: [['a', 'b.x', 'one'], ['c', 'b.x', 'two']] });
+    await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    // Both at 15 on a 24 px side: 15 and 23, then moved back to 8 and 16.
+    expect(root.views[0]!.portPositions).toEqual({ b: { '#0': { side: 'west', offset: 8 }, '#1': { side: 'west', offset: 16 } } });
+  });
+
+  it("a named port of the inner node gives the port's side, and the leg ends at that port", async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const box = column('t.box', { ports: true });
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, ports: { 'b.x': ['p'] }, edges: [['a', 'b.x#p', 'in']] });
+    const r = await composeLayout(root, input, {}, plan(['b', 't.box']), registry(root, box), ctx());
+    // `b.x`'s port `p` is on its east side, at (25, 15) in `b`.
+    expect(root.views[0]!.portPositions).toEqual({ b: { '#0': { side: 'east', offset: 15 } } });
+    const e = edge(r, 'in');
+    const port = r.nodes[n('b.x')]!.ports!['p']!.point;
+    expect(points(e).at(-2)).toEqual({ x: port.x + 3, y: port.y });
+    expect(e.end.y).toBe(port.y);
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it("a lifted edge's label is the parent's, placed on its outside route, once", async () => {
+    const root = column('t.root', { routes: true, ports: true });
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, edges: [['a', 'b.x', 'in']], edgeLabels: ['in'] });
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    expect(r.labels.filter((l) => l.labelId === 'l:in')).toHaveLength(1);
+  });
+
+  it('under an engine that leaves routing to the host, or routes without ports, the edge is in no view and is drawn straight end to end (C15)', async () => {
+    for (const opts of [{ ports: true }, { routes: true }] as const) {
+      const root = seeing(column('t.root', opts));
+      const input = inputOf({ tree: { a: [], b: ['b.x'] }, edges: [['a', 'b.x', 'in']] });
+      const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+      expect(root.views[0]!.graph.edges).toEqual([]);
+      expect(root.views[0]!.portPositions).toBeUndefined();
+      expect(edge(r, 'in').route).toHaveLength(1);
+    }
+  });
+
+  it("a box's own ports stay its parent's (C22); an edge from inside a box to its own port, and a self-loop on a box, are as before", async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, ports: { b: ['p'] }, edges: [['a', 'b#p', 'toport'], ['a', 'b.x', 'in'], ['b.x', 'b#p', 'inner'], ['b', 'b', 'loop']] });
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    expect(root.views[0]!.graph.nodes[n('b')]!.ports).toEqual([
+      { id: 'p', side: 'east' },
+      { id: '#0', side: 'west' },
+    ]);
+    expect(Object.keys(r.nodes[n('b')]!.ports!)).toEqual(['p']);
+    expect(edge(r, 'inner').route).toHaveLength(1);
+    expect(root.views[0]!.graph.edges.map((e) => e.id)).toEqual(['toport', 'in', 'loop']);
+  });
+
+  it('a synthetic port id never meets a port the document declared on the box', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, ports: { b: ['#0'] }, edges: [['a', 'b.x', 'in']] });
+    await composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box')), ctx());
+    expect(root.views[0]!.graph.nodes[n('b')]!.ports.map((p) => p.id)).toEqual(['#0', '#1']);
+  });
+
+  it('a box that fails is dissolved, and an edge into it is no longer lifted', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], b: ['b.x'] }, edges: [['a', 'b.x', 'in']] });
+    const r = await composeLayout(root, input, RIGHT, plan(['b', 't.bad']), registry(root, failing('t.bad', 'throw')), ctx());
+    expect(root.views[0]!.graph.edges).toMatchObject([{ id: 'in', from: { node: 'a' }, to: { node: 'b.x' }, directed: 'forward' }]);
+    expect(root.views[0]!.portPositions).toBeUndefined();
+    expect(edge(r, 'in').route).toHaveLength(2);
+  });
+
+  it('nested boxes: the leg runs from the outer box to the real node, through the inner box', async () => {
+    const root = seeing(column('t.root', { routes: true, ports: true }));
+    const input = inputOf({ tree: { a: [], o: ['o.i'], 'o.i': ['o.i.x'] }, edges: [['a', 'o.i.x', 'deep']] });
+    const r = await composeLayout(root, input, RIGHT, plan(['o', 't.box'], ['o.i', 't.box']), registry(root, column('t.box')), ctx());
+    expect(root.views[0]!.graph.edges).toMatchObject([{ id: 'deep', to: { node: 'o', port: '#0' } }]);
+    const x = r.nodes[n('o.i.x')]!.frame;
+    const e = edge(r, 'deep');
+    expect(points(e).at(-2)).toEqual({ x: r.nodes[n('o')]!.frame.x, y: x.y + x.h / 2 });
+    expect(detachedEdges(input.graph, quantize(r, 64), METRICS.arrowSize)).toEqual([]);
+  });
+
+  it('two runs are identical (determinism)', async () => {
+    const root = column('t.root', { routes: true, ports: true });
+    const input = inputOf({ tree: { a: [], b: ['b.x', 'b.y'], c: [] }, edges: [['a', 'b.y'], ['b.x', 'c'], ['a', 'b.x']] });
+    const go = () => composeLayout(root, input, RIGHT, plan(['b', 't.box']), registry(root, column('t.box', { determinism: 'quantized', gap: 0.37 })), ctx());
+    expect(JSON.stringify(await go())).toBe(JSON.stringify(await go()));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // The per-box cache (DD-14 C32, `perf/b8-cache`).
 // ---------------------------------------------------------------------------
 
@@ -802,6 +1114,28 @@ describe('the per-box cache (DD-14 C32)', () => {
     expect(await both(root, box, inputOf({ tree: { ...nested.tree, 'o.i': ['o.i.x', 'o.i.y'] } }), cache, p)).toEqual(['o.i', 'o']);
     // A leaf of `o` itself changes `o` alone.
     expect(await both(root, box, inputOf({ tree: { ...nested.tree, o: ['o.i', 'o.k', 'o.m'] } }), cache, p)).toEqual(['o']);
+  });
+
+  it("a box whose inner box's boundary port moved is laid out again: port positions are in its key (DD-14 C17)", async () => {
+    const root = column('t.root');
+    const route = column('t.route', { routes: true, ports: true });
+    const box = column('t.box');
+    const cache = new LayoutCache();
+    const spec: Spec = { tree: { p: ['p.h', 'p.q'], 'p.q': ['p.q.r', 'p.q.s'] }, edges: [['p.h', 'p.q.s', 'in']] };
+    // `reverse` swaps `p.q.r` and `p.q.s` inside `p.q`, whose size stays the
+    // same: `p`'s view changes only in where `p.q`'s boundary port is.
+    const p = (reverse: boolean) => plan(['p', 't.route'], ['p.q', 't.box', { reverse }]);
+    const run = async (reverse: boolean) => {
+      const before = route.calls.length;
+      const cached = await composeLayout(root, inputOf(spec), {}, p(reverse), registry(root, route, box), ctx(), cache);
+      const calls = route.calls.slice(before);
+      expect(cached).toStrictEqual(await composeLayout(root, inputOf(spec), {}, p(reverse), registry(root, route, box), ctx()));
+      return calls;
+    };
+    expect(await run(false)).toEqual(['p']);
+    expect(await run(false)).toEqual([]);
+    expect(await run(true)).toEqual(['p']);
+    expect(await run(true)).toEqual([]);
   });
 
   it('a result with notes is reused only when the spans are the same too; one without, whatever the spans', async () => {

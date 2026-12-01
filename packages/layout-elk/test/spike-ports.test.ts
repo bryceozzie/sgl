@@ -92,6 +92,16 @@ describe('spike: FIXED_POS ports on a leaf under INCLUDE_CHILDREN (DD-14 C13, C1
   });
 });
 
+describe('spike, found while building: a FIXED_POS node and an edge with no port', () => {
+  it("attaches the edge at the node's corner, so every edge end on a box with boundary ports needs a port of its own", async () => {
+    const graph = rootOf([leaf('a'), box('b', [port('b#n', 'NORTH', 30, 0)]), leaf('c')], [edge('e1', 'a', 'b#n'), edge('e2', 'b', 'c')]);
+    const out = await (await loadElk()).layout(graph);
+    const b = out.children!.find((c) => c.id === 'b')!;
+    // `b -> c` leaves `b` at its bottom-left corner, not the middle of a side.
+    expect(ends(out, 'e2').start).toEqual({ x: b.x!, y: b.y! + 100 });
+  });
+});
+
 describe('spike: a per-container elk.direction under INCLUDE_CHILDREN (DD-14 C38)', () => {
   it("is ignored: a plain container's children follow the root's direction", async () => {
     const graph = rootOf(
