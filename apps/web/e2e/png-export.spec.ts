@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { BUILT_IN, resolveTheme } from '@sgl/theme';
-import { openFile, pngPixel, pngSize, renderedSvg, saveAs, savePng, toastMessages, waitForExactNodeCount, waitForTheme } from './helpers.js';
+import { openFile, pngPixel, pngSize, renderedSvg, saveAs, savePng, toastMessages, uninstalled, waitForExactNodeCount, waitForTheme } from './helpers.js';
 
 /**
  * D6 and D7 (DD-08 §7): Save ▾ → PNG image at 1×, 2× or 3×, and Copy SVG /
@@ -67,21 +67,33 @@ test('the PNG’s background is the theme’s canvas colour, light and dark', as
 test('the PNG’s text is drawn with the embedded font, not a fallback', async ({ page }) => {
   const saved = await savePng(page, 2);
   // `lastGood.svg` itself (Save ▾ SVG without the faces it embeds, D2).
-  const svg = (await saveAs(page, 'svg')).text.replace(/@font-face\{[^}]*\}\n/g, '');
+  const svg = await uninstalled(page, (await saveAs(page, 'svg')).text.replace(/@font-face\{[^}]*\}\n/g, ''));
   expect(svg).not.toContain('@font-face');
   // The same SVG rasterised the naive way, as an <img> with no font of its
   // own: the isolated image document cannot see the page's Inter, so it
   // falls back. The exported PNG must not be that picture.
   const differs = await page.evaluate(
     async ({ svg, b64 }) => {
-      const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-      const img = new Image();
-      img.src = url;
-      await img.decode();
       const bin = atob(b64);
       const data = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
       const exported = await createImageBitmap(new Blob([data], { type: 'image/png' }));
+      // The same SVG at the PNG's own pixel size (the viewBox kept), as the
+      // exporter's copy is, so both are rasterised at 2× and a fallback face
+      // on both sides gives the same pixels. Drawn from a 1× decode instead,
+      // every edge pixel differs, fallback or not, and the comparison proves
+      // nothing about the font.
+      const sized = svg
+        .replace(/<svg\b[^>]*>/, (tag) =>
+          tag
+            .replace(/(\swidth=")[^"]*"/, `$1${exported.width}"`)
+            .replace(/(\sheight=")[^"]*"/, `$1${exported.height}"`)
+            .replace(/(\sviewBox="[^"]*")/, '$1 preserveAspectRatio="none"'),
+        );
+      const url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml' }));
+      const img = new Image();
+      img.src = url;
+      await img.decode();
       const draw = (src: CanvasImageSource): Uint8ClampedArray => {
         const c = new OffscreenCanvas(exported.width, exported.height);
         const ctx = c.getContext('2d')!;

@@ -31,6 +31,61 @@ async function decode(blob: Blob): Promise<{ readonly width: number; readonly he
   return { width: bitmap.width, height: bitmap.height, data: ctx.getImageData(0, 0, bitmap.width, bitmap.height).data };
 }
 
+/**
+ * The "no embedded faces" control must draw in a face that is not Inter. That
+ * fails where Inter is installed system-wide (as in the dev container image,
+ * whose `fc-match` answers Inter for system-ui, sans-serif and unknown names
+ * alike): an isolated `<img>` still sees system fonts, so the unembedded copy
+ * is drawn in Inter anyway and the trap is invisible. So the control is
+ * rewritten to the `serif` generic, a guaranteed non-Inter face, but only when
+ * a probe finds Inter installed. Where it is not (CI), the control is left as
+ * it always was: the real fallback the product would be drawn in, which keeps
+ * the stronger check that the embedded copy differs from that exact picture
+ * (and so fails if embedding breaks). The embedded half is never altered. With
+ * system Inter, broken embedding is invisible to the embedded half as well
+ * (Inter is there regardless), so such a machine is a weaker environment for
+ * these tests, not a stronger one; CI is where they bite.
+ */
+const rewriteToSerif = (svg: string): string => svg.replace(/font-family:[^;}]*/g, 'font-family:serif');
+
+/** Whether an isolated `<img>` draws `font-family:Inter` in Inter with no face embedded. */
+const systemInterInstalled = async (interUrl: string): Promise<boolean> => {
+  const label = 'Hamburgefontsiv WAVE 0123';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="100"><rect width="900" height="100" fill="#fff"/><text x="10" y="70" font-family="Inter" font-size="64" fill="#000">${label}</text></svg>`;
+  const img = new Image();
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  img.src = url;
+  await img.decode();
+  URL.revokeObjectURL(url);
+  const canvas = new OffscreenCanvas(900, 100);
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
+  const data = ctx.getImageData(0, 0, 900, 100).data;
+  let left = Infinity;
+  let right = -1;
+  for (let y = 0; y < 100; y++) {
+    for (let x = 0; x < 900; x++) {
+      if (data[(y * 900 + x) * 4]! < 128) {
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+      }
+    }
+  }
+  // The reference: the bundled WOFF2 itself, under a name nothing else uses.
+  const ref = new FontFace('InterRef', `url(${interUrl})`);
+  await ref.load();
+  document.fonts.add(ref);
+  const m = new OffscreenCanvas(1, 1).getContext('2d')!;
+  m.font = '64px InterRef';
+  const t = m.measureText(label);
+  return Math.abs(right - left + 1 - (t.actualBoundingBoxLeft + t.actualBoundingBoxRight)) <= 2;
+};
+
+/** `svg` as the unembedded control: unchanged unless Inter is installed on this machine. */
+async function uninstalled(svg: string): Promise<string> {
+  return (await systemInterInstalled(inter400)) ? rewriteToSerif(svg) : svg;
+}
+
 async function png(svg: string, scale: 1 | 2 | 3, embedFonts = true): Promise<Blob> {
   const result = await rasterizePng(svg, scale, { embedFonts });
   if (!result.ok) throw new Error(result.message);
@@ -120,7 +175,7 @@ ${WEIGHTS.map((w, i) => `.w${i}{font-weight:${w}}`).join('\n')}</style><rect cla
 
   it('without embedding (the trap), a fallback face is drawn instead: the probe tells them apart', async () => {
     const withFont = await decode(await png(PROBE, 1));
-    const without = await decode(await png(PROBE, 1, false));
+    const without = await decode(await png(await uninstalled(PROBE), 1, false));
     let differing = 0;
     for (let i = 0; i < withFont.data.length; i += 4) if (Math.abs(withFont.data[i]! - without.data[i]!) > 64) differing += 1;
     expect(differing).toBeGreaterThan(200);
@@ -131,7 +186,7 @@ ${WEIGHTS.map((w, i) => `.w${i}{font-weight:${w}}`).join('\n')}</style><rect cla
   it('a real diagram’s labels change with the font too', async () => {
     const svg = await lastGoodSvg(DOC);
     const a = await decode(await png(svg, 2));
-    const b = await decode(await png(svg, 2, false));
+    const b = await decode(await png(await uninstalled(svg), 2, false));
     let differing = 0;
     for (let i = 0; i < a.data.length; i += 4) if (Math.abs(a.data[i]! - b.data[i]!) > 64) differing += 1;
     expect(differing).toBeGreaterThan(50);

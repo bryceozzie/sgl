@@ -125,11 +125,11 @@ test('a root `@layout.direction: right` turns the tree, and Options ▾ shows it
 /**
  * Degradation, as `elk`'s lazy chunk degrades (DD-06 §3): the request fails
  * with SGL4011 naming the engine, the previous picture stays, and the app
- * goes on working under another engine. The browser's module map remembers a
- * failed dynamic import for the life of the worker, so a retry in the same
- * worker fails again with the network back (as elk's would; 07 §2.1 F33,
- * recorded here and not fixed); the chunk loads with the next worker, here a
- * reload.
+ * goes on working under another engine. Some browsers remember a failed
+ * dynamic import for the life of the worker, so a retry in the same worker
+ * fails again with the network back (as elk's would; 07 §2.1 F33), while
+ * current Chromium retries and succeeds; the step accepts both. The chunk
+ * loads with the next worker, here a reload, in every browser.
  */
 test('if the std-trees chunk cannot be fetched: SGL4011 and the previous picture kept, as elk; other engines still work; a reload loads it', async ({ page, context }) => {
   let block = true;
@@ -149,14 +149,26 @@ test('if the std-trees chunk cannot be fetched: SGL4011 and the previous picture
   await switchEngine(page, 'sgl.grid', underElk);
   await expect.poll(() => diagnosticCodes(page), { timeout: 20_000 }).toEqual([]);
 
-  // With the network back, the same worker still fails: the browser keeps
-  // the failed import (07 §2.1 F33, not fixed here). This records today's
-  // behaviour; fixing F33 turns this step into the retry succeeding.
+  // With the network back, what the same worker does depends on the browser
+  // (07 §2.1 F33): older Chromium, Firefox and WebKit keep the failed import
+  // and answer SGL4011 again; Chromium 1243 (Playwright 1.63) retries it and
+  // the tree lays out. Either is accepted here; the strict steps are the ones
+  // above (fails while blocked, previous picture kept, grid still works) and
+  // the reload below.
   block = false;
   const underGrid = await layoutGeometryHash(page);
   await page.locator('.engine-picker select').selectOption('sgl.tree');
-  await expect.poll(() => diagnosticCodes(page), { timeout: 20_000 }).toEqual(['SGL4011']);
-  expect(await layoutGeometryHash(page)).toBe(underGrid);
+  await expect
+    .poll(
+      async () => {
+        const codes = await diagnosticCodes(page);
+        if (codes.length === 1 && codes[0] === 'SGL4011') return (await layoutGeometryHash(page)) === underGrid ? 'still failed' : 'failed but layout moved';
+        if (codes.length === 0) return (await layoutGeometryHash(page)) !== underGrid ? 'retried' : 'pending';
+        return `unexpected ${codes.join(',')}`;
+      },
+      { timeout: 20_000 },
+    )
+    .toMatch(/^(still failed|retried)$/);
 
   // The next worker loads the chunk.
   await page.reload();
