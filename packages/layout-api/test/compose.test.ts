@@ -12,7 +12,7 @@ import {
   type Size,
 } from '@sgl/core';
 import { describe, expect, it } from 'vitest';
-import { composeLayout, layoutView, type LayoutPlan } from '../src/compose.js';
+import { composeInWorker, composeLayout, LayoutCache, layoutView, viewIndex, type LayoutPlan } from '../src/compose.js';
 import { conformanceContext, detachedEdges, runConformance, runHostSequence } from '../src/conformance.js';
 import {
   LAYOUT_API_VERSION,
@@ -20,6 +20,7 @@ import {
   type LayoutEngine,
   type LayoutInput,
   type EdgeLayout,
+  type LabelPlacement,
   type LayoutResult,
   type NodeLayout,
   type NodeSizing,
@@ -53,6 +54,13 @@ interface Spec {
 const LEAF: Size = { w: 20, h: 10 };
 const LABEL: Size = { w: 12, h: 6 };
 
+/** `rec[key]` if `rec` has it as its own, so a node may be named `constructor`. */
+const ownOf = <T>(rec: Readonly<Record<string, T>> | undefined, key: string): T | undefined => (rec !== undefined && Object.hasOwn(rec, key) ? rec[key] : undefined);
+/** `rec[key] = value` as an own property, so a node may be named `__proto__`. */
+const put = <T>(rec: Record<string, T>, key: string, value: T): void => {
+  Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+};
+
 function inputOf(spec: Spec): LayoutInput {
   const nodes: Record<string, GraphNode> = {};
   const parentOf = new Map<string, string>();
@@ -63,14 +71,14 @@ function inputOf(spec: Spec): LayoutInput {
   const labelSizes: Record<LabelId, Size> = {};
   const sizing: Record<NodeId, NodeSizing> = {};
   for (const id of all) {
-    const kids = spec.tree[id] ?? [];
+    const kids = ownOf(spec.tree, id) ?? [];
     const isHidden = hidden.has(id);
     const labelId = isHidden ? null : asLabelId(`l:${id}`);
     if (labelId !== null) {
       labels[labelId] = { id: labelId, owner: { kind: 'node', id: asNodeId(id) }, role: 'title', runs: [{ text: id }] };
       labelSizes[labelId] = LABEL;
     }
-    nodes[id] = {
+    put(nodes, id, {
       id: asNodeId(id),
       path: id.split('.'),
       parent: parentOf.has(id) ? asNodeId(parentOf.get(id)!) : null,
@@ -79,22 +87,25 @@ function inputOf(spec: Spec): LayoutInput {
       shape: 'rect',
       classes: [],
       labelId,
-      ports: (spec.ports?.[id] ?? []).map((p) => ({ id: p as PortId, side: 'east' as const })),
-      config: spec.config?.[id] ?? {},
+      ports: (ownOf(spec.ports, id) ?? []).map((p) => ({ id: p as PortId, side: 'east' as const })),
+      config: ownOf(spec.config, id) ?? {},
       hidden: isHidden,
       span: { from: id.length, to: id.length * 2 },
-    };
-    sizing[asNodeId(id)] =
+    });
+    put(
+      sizing,
+      id,
       kids.length > 0
         ? { intrinsic: LABEL, contentInset: [2, 3, 4, 5], padding: [10, 3, 4, 5] }
-        : { intrinsic: LEAF, contentInset: [1, 1, 1, 1], padding: [1, 1, 1, 1] };
+        : { intrinsic: LEAF, contentInset: [1, 1, 1, 1], padding: [1, 1, 1, 1] },
+    );
   }
   const roots = [...all].filter((id) => !parentOf.has(id));
   const order: NodeId[] = [];
   const walk = (id: string): void => {
     if (hidden.has(id)) return;
     order.push(asNodeId(id));
-    for (const k of spec.tree[id] ?? []) walk(k);
+    for (const k of ownOf(spec.tree, id) ?? []) walk(k);
   };
   for (const r of roots) walk(r);
   const edgeLabels = new Set(spec.edgeLabels ?? []);
@@ -696,3 +707,421 @@ describe('fix round 1', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// The per-box cache (DD-14 C32, `perf/b8-cache`).
+// ---------------------------------------------------------------------------
+
+describe('the per-box cache (DD-14 C32)', () => {
+  /** root: `a`, boxes `b` (`b.x`, `b.y`) and `c` (`c.x`), and `d`. */
+  const TWO: Spec = { tree: { a: [], b: ['b.x', 'b.y'], c: ['c.x'], d: [] }, edges: [['b.x', 'b.y'], ['a', 'c.x'], ['a', 'd']], edgeLabels: ['b.x>b.y'] };
+  const PLAN = plan(['b', 't.box'], ['c', 't.box']);
+
+  /** Every node's and edge's span moved by `d`: an edit earlier in the text. */
+  const shifted = (input: LayoutInput, d: number): LayoutInput => {
+    const nodes: Record<string, GraphNode> = {};
+    for (const [id, node] of Object.entries(input.graph.nodes)) nodes[id] = { ...node, span: { from: node.span.from + d, to: node.span.to + d } };
+    const edges = input.graph.edges.map((e) => ({ ...e, span: { from: e.span.from + d, to: e.span.to + d } }));
+    return { ...input, graph: { ...input.graph, nodes: nodes as SemanticGraph['nodes'], edges } };
+  };
+
+  /** Composes `input` with and without `cache`; they must agree exactly
+   *  (`toStrictEqual` compares numbers with `Object.is`, so `-0` too), and
+   *  the fresh run's box calls are returned. */
+  const both = async (root: LayoutEngine, box: LayoutEngine & { calls: (NodeId | null)[] }, input: LayoutInput, cache: LayoutCache, p: LayoutPlan = PLAN) => {
+    const before = box.calls.length;
+    const cached = await composeLayout(root, input, {}, p, registry(root, box), ctx(), cache);
+    const calls = box.calls.slice(before);
+    const fresh = await composeLayout(root, input, {}, p, registry(root, box), ctx());
+    expect(JSON.stringify(cached)).toBe(JSON.stringify(fresh));
+    expect(cached).toStrictEqual(fresh);
+    return calls;
+  };
+
+  it('a repeated request runs no box engine, and its result is exactly the uncached one', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const input = inputOf(TWO);
+    expect(await both(root, box, input, cache)).toEqual(['c', 'b']);
+    expect(await both(root, box, input, cache)).toEqual([]);
+    expect(await both(root, box, input, cache)).toEqual([]);
+    expect(cache.size).toBe(2);
+    expect([cache.hits, cache.misses]).toEqual([4, 2]);
+  });
+
+  it('an edit inside one box lays out that box alone; the other is reused, moved into place', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    await both(root, box, inputOf(TWO), cache);
+    // `b` gains a child: it grows, so `c` moves down, and is reused there.
+    const edited = inputOf({ ...TWO, tree: { ...TWO.tree, b: ['b.x', 'b.y', 'b.z'] } });
+    expect(await both(root, box, edited, cache)).toEqual(['b']);
+  });
+
+  it('an edit outside every box, which moves every span after it, lays out no box', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    await both(root, box, inputOf(TWO), cache);
+    const edited = shifted(inputOf({ ...TWO, tree: { e: [], ...TWO.tree } }), 17);
+    expect(await both(root, box, edited, cache)).toEqual([]);
+  });
+
+  it("a label measured at another size (a theme's font) lays out the box that holds it, and only that box", async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const input = inputOf(TWO);
+    await both(root, box, input, cache);
+    const label = asLabelId('l:b.x>b.y');
+    expect(await both(root, box, { ...input, labelSizes: { ...input.labelSizes, [label]: { w: 30, h: 6 } } }, cache)).toEqual(['b']);
+  });
+
+  it("an edit to one box's options, engine version, or the theme's metrics lays out what it reaches", async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const input = inputOf(TWO);
+    await both(root, box, input, cache);
+    expect(await both(root, box, input, cache, plan(['b', 't.box', { gap: 9 }], ['c', 't.box']))).toEqual(['b']);
+    const next = { ...box, version: '0.0.1', calls: box.calls };
+    expect(await both(root, next, input, cache)).toEqual(['c', 'b']);
+    const before = box.calls.length;
+    await composeLayout(root, input, {}, PLAN, registry(root, box), { ...ctx(), metrics: { ...METRICS, arrowSize: 9 } }, cache);
+    expect(box.calls.slice(before)).toEqual(['c', 'b']);
+  });
+
+  it("an inner box that changes size lays out its parent box again; a sibling's contents do not", async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const nested: Spec = { tree: { o: ['o.i', 'o.k'], 'o.i': ['o.i.x'], s: ['s.x'] } };
+    const p = plan(['o', 't.box'], ['o.i', 't.box'], ['s', 't.box']);
+    expect(await both(root, box, inputOf(nested), cache, p)).toEqual(['s', 'o.i', 'o']);
+    expect(await both(root, box, inputOf({ tree: { ...nested.tree, 'o.i': ['o.i.x', 'o.i.y'] } }), cache, p)).toEqual(['o.i', 'o']);
+    // A leaf of `o` itself changes `o` alone.
+    expect(await both(root, box, inputOf({ tree: { ...nested.tree, o: ['o.i', 'o.k', 'o.m'] } }), cache, p)).toEqual(['o']);
+  });
+
+  it('a result with notes is reused only when the spans are the same too; one without, whatever the spans', async () => {
+    const noting = column('t.note');
+    const note: LayoutEngine & { calls: (NodeId | null)[] } = {
+      ...noting,
+      async layout(i, c) {
+        const r = await noting.layout(i, c);
+        return i.scope === n('b') ? { ...r, notes: [{ code: 'SGL4020', span: i.graph.nodes[n('b.x')]!.span, params: { node: 'b.x' } }] } : r;
+      },
+    };
+    const root = column('t.root');
+    const cache = new LayoutCache();
+    const p = plan(['b', 't.note'], ['c', 't.note']);
+    await both(root, note, inputOf(TWO), cache, p);
+    expect(await both(root, note, shifted(inputOf(TWO), 5), cache, p)).toEqual(['b']);
+    expect(await both(root, note, shifted(inputOf(TWO), 5), cache, p)).toEqual([]);
+  });
+
+  it('a box whose engine draws on ctx.random, ctx.log or ctx.measure is never stored; nor is a failure', async () => {
+    const root = column('t.root');
+    for (const use of ['random', 'log', 'measure'] as const) {
+      const base = column('t.box');
+      const impure: LayoutEngine & { calls: (NodeId | null)[] } = {
+        ...base,
+        async layout(i, c) {
+          if (use === 'random') c.random();
+          else if (use === 'log') c.log('info', 'hello');
+          else await c.measure.layoutRunsAsync([], {});
+          return base.layout(i, c);
+        },
+      };
+      const cache = new LayoutCache();
+      const context = { ...ctx(), measure: { layoutRuns: () => ({}), layoutRunsAsync: () => Promise.resolve({}) } };
+      for (let i = 0; i < 2; i += 1) await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, impure), context, cache);
+      expect(base.calls, use).toEqual(['c', 'b', 'c', 'b']);
+      expect(cache.size, use).toBe(0);
+    }
+    const bad = failing('t.box', 'throw');
+    const cache = new LayoutCache();
+    for (let i = 0; i < 2; i += 1) await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, bad), ctx(), cache);
+    expect(bad.calls).toBe(4);
+    expect(cache.size).toBe(0);
+  });
+
+  it('keeps what the last two finished requests used; a request stopped part-way ends no generation', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const a = inputOf(TWO);
+    const b = inputOf({ ...TWO, tree: { ...TWO.tree, b: ['b.x'] } });
+    const c = inputOf({ ...TWO, tree: { ...TWO.tree, b: ['b.y'] } });
+    await both(root, box, a, cache); // b@a, c
+    await both(root, box, b, cache); // b@b; b@a is kept one more request
+    expect(await both(root, box, a, cache)).toEqual([]); // an edit undone hits
+    await both(root, box, c, cache); // b@c; b@b was last used two requests ago
+    expect(cache.size).toBe(3); // b@a, b@c, c
+    await both(root, box, c, cache); // now b@a was too
+    expect(cache.size).toBe(2);
+    expect(await both(root, box, b, cache)).toEqual(['b']);
+    expect(await both(root, box, a, cache)).toEqual(['b']);
+
+    // Superseded: the controller fires once the first box ran.
+    const fresh = new LayoutCache();
+    await composeLayout(root, a, {}, PLAN, registry(root, box), ctx(), fresh);
+    const controller = new AbortController();
+    const stopping = { ...box, calls: box.calls, layout: async (i: LayoutInput, x: LayoutContext) => { const r = await box.layout(i, x); controller.abort(); return r; } };
+    for (let i = 0; i < 3; i += 1) await expect(composeLayout(root, b, {}, PLAN, registry(root, stopping), ctx(controller), fresh)).rejects.toThrow(/abort/i);
+    // b@a and c are still there; b@b, finished after the abort, is not stored.
+    expect(fresh.size).toBe(2);
+    const before = box.calls.length;
+    await composeLayout(root, a, {}, PLAN, registry(root, box), ctx(), fresh);
+    expect(box.calls.slice(before)).toEqual([]);
+  });
+
+  it('when full, stores nothing new and keeps what it has: a scan larger than the cache still hits (07 §2.1 F24)', async () => {
+    const root = column('t.root');
+    const box = column('t.box');
+    const cache = new LayoutCache({ entries: 3, bytes: Number.POSITIVE_INFINITY });
+    const spec: Spec = { tree: Object.fromEntries(['p', 'q', 'r', 's', 't'].map((id) => [id, [`${id}.x`]])) };
+    const p = plan(['p', 't.box'], ['q', 't.box'], ['r', 't.box'], ['s', 't.box'], ['t', 't.box']);
+    expect(await both(root, box, inputOf(spec), cache, p)).toEqual(['t', 's', 'r', 'q', 'p']);
+    for (let i = 0; i < 3; i += 1) expect(await both(root, box, inputOf(spec), cache, p)).toEqual(['q', 'p']);
+    expect(cache.size).toBe(3);
+
+    const small = new LayoutCache({ entries: 100, bytes: 1 });
+    await both(root, box, inputOf(spec), small, p);
+    expect([small.size, small.bytes]).toEqual([0, 0]);
+    const sized = new LayoutCache();
+    await both(root, box, inputOf(spec), sized, p);
+    expect(sized.bytes).toBeGreaterThan(0);
+    const room = new LayoutCache({ entries: 100, bytes: sized.bytes - 1 });
+    await both(root, box, inputOf(spec), room, p);
+    expect(room.size).toBe(4);
+  });
+
+  it("is cleared when the document's engine changes", async () => {
+    const root = column('t.root');
+    const other = column('t.other');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    await both(root, box, inputOf(TWO), cache);
+    expect(await both(other, box, inputOf(TWO), cache)).toEqual(['c', 'b']);
+    expect(await both(other, box, inputOf(TWO), cache)).toEqual([]);
+    expect(await both(root, box, inputOf(TWO), cache)).toEqual(['c', 'b']);
+  });
+
+  it('keys are exact: -0 is not 0, and a missing key is not an undefined one', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const input = inputOf(TWO);
+    const withSizing = (s: NodeSizing): LayoutInput => ({ ...input, sizing: { ...input.sizing, [n('b.x')]: s } });
+    const base = input.sizing[n('b.x')]!;
+    await both(root, box, withSizing({ ...base, contentInset: [0, 1, 1, 1] }), cache);
+    expect(await both(root, box, withSizing({ ...base, contentInset: [-0, 1, 1, 1] }), cache)).toEqual(['b']);
+    await both(root, box, withSizing(base), cache);
+    expect(await both(root, box, withSizing({ ...base, aspectRatio: undefined } as unknown as NodeSizing), cache)).toEqual(['b']);
+  });
+
+  it('what it hands out is a copy: changing a composed result changes nothing cached', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    // `b` first, at (0, 0) in its own layout and in the root's: its
+    // contents are then moved by nothing, so without a copy the composed
+    // result would hold the cached objects themselves.
+    const spec: Spec = { tree: { b: ['b.x'], c: ['c.x'] } };
+    const first = await composeLayout(root, inputOf(spec), {}, PLAN, registry(root, box), ctx(), cache);
+    const expected = JSON.stringify(first);
+    expect(first.nodes[n('b')]!.frame).toMatchObject({ x: 0, y: 0 });
+    (first.nodes[n('b.x')]!.frame as { x: number }).x = 999;
+    const second = await composeLayout(root, inputOf(spec), {}, PLAN, registry(root, box), ctx(), cache);
+    expect(JSON.stringify(second)).toBe(expected);
+    (second.nodes[n('b.x')]!.frame as { y: number }).y = 999;
+    expect(JSON.stringify(await composeLayout(root, inputOf(spec), {}, PLAN, registry(root, box), ctx(), cache))).toBe(expected);
+    expect(box.calls).toEqual(['c', 'b']);
+  });
+
+  it("composeInWorker keeps one cache across the worker's requests", async () => {
+    const root = column('t.root');
+    const box = column('t.worker-box', { gap: 3 });
+    const p = plan(['b', 't.worker-box'], ['c', 't.worker-box']);
+    await composeInWorker(root, inputOf(TWO), {}, p, registry(root, box), ctx());
+    await composeInWorker(root, inputOf(TWO), {}, p, registry(root, box), ctx());
+    expect(box.calls).toEqual(['c', 'b']);
+  });
+
+  it('fix round 1, item 1: a result its engine gave once the request was aborted is not stored', async () => {
+    const root = column('t.root');
+    const base = column('t.box', { gap: 3 });
+    // Aborts its own request while laying out `b`, then gives a cheaper,
+    // valid result for an aborted request (no gap), as an engine may.
+    let stop: AbortController | null = new AbortController();
+    const degrading: LayoutEngine & { calls: (NodeId | null)[] } = {
+      ...base,
+      async layout(i, c) {
+        if (i.scope === n('b')) stop?.abort();
+        return base.layout(i, c.signal.aborted ? { ...c, options: { gap: 0 } } : c);
+      },
+    };
+    const cache = new LayoutCache();
+    await expect(composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, degrading), ctx(stop), cache)).rejects.toThrow(/abort/i);
+    stop = null;
+    expect(await both(root, degrading, inputOf(TWO), cache)).toEqual(['b']);
+    expect(await both(root, degrading, inputOf(TWO), cache)).toEqual([]);
+  });
+
+  it('fix round 1, item 2: what the composer drops is not stored, and a result or key the cache cannot copy is laid out as uncached', async () => {
+    const root = column('t.root');
+    const fn = (): number => 1;
+    const cyclic: Record<string, unknown> = {};
+    cyclic['self'] = cyclic;
+    /** `column`, with `extra` spread over its result and, with `node`, over the scope's own layout. */
+    const adding = (extra: Record<string, unknown>, node = false): LayoutEngine & { calls: (NodeId | null)[] } => {
+      const base = column('t.box', { gap: 3 });
+      return {
+        ...base,
+        async layout(i, c) {
+          const r = await base.layout(i, c);
+          if (!node) return { ...r, ...extra } as LayoutResult;
+          return { ...r, nodes: { ...r.nodes, [i.scope!]: { ...r.nodes[i.scope!]!, ...extra } } };
+        },
+      };
+    };
+    // Fields the composer drops: stored without them.
+    const dropped: [string, Record<string, unknown>][] = [
+      ['a function', { debug: fn }],
+      ['a cycle', { diagnostics: [cyclic] }],
+      ['a BigInt', { layers: [{ id: 'x', z: 1n }] }],
+      ['a Symbol', { debug: Symbol('x') }],
+    ];
+    for (const [what, extra] of dropped) {
+      const box = adding(extra);
+      const cache = new LayoutCache();
+      expect(await both(root, box, inputOf(TWO), cache), what).toEqual(['c', 'b']);
+      expect(await both(root, box, inputOf(TWO), cache), what).toEqual([]);
+    }
+    // Inside a field it keeps: the box is laid out every time, never stored.
+    // (Compared by `toStrictEqual` alone: JSON cannot write the cycle.)
+    for (const [what, extra] of [['a function', { debug: fn }], ['a cycle', { debug: cyclic }], ['a BigInt', { debug: 1n }], ['a Map', { debug: new Map([[1, 2]]) }]] as const) {
+      const box = adding(extra, true);
+      const cache = new LayoutCache();
+      for (let i = 0; i < 2; i += 1) {
+        const before = box.calls.length;
+        const cached = await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, box), ctx(), cache);
+        expect(box.calls.slice(before), what).toEqual(['c', 'b']);
+        expect(cached, what).toStrictEqual(await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, box), ctx()));
+      }
+      expect(cache.size, what).toBe(0);
+    }
+    // In the key (a plan's options are the worker message's, untrusted): a
+    // BigInt cannot be keyed, and a Map would key as `{}` whatever it holds.
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const big = plan(['b', 't.box', { big: 1n }], ['c', 't.box']);
+    expect(await both(root, box, inputOf(TWO), cache, big)).toEqual(['c', 'b']);
+    expect(await both(root, box, inputOf(TWO), cache, big)).toEqual(['b']);
+    const base = column('t.box');
+    const mapped: LayoutEngine & { calls: (NodeId | null)[] } = { ...base, layout: (i, c) => base.layout(i, { ...c, options: { gap: (c.options['m'] as Map<string, number>).get('gap') ?? 3 } }) };
+    const maps = new LayoutCache();
+    expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map([['gap', 9]]) }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
+    expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map() }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
+  });
+
+  it('fix round 1, item 3: a request aborted after its last check ends no generation either', async () => {
+    const root = column('t.root');
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const a = inputOf(TWO);
+    const b = inputOf({ ...TWO, tree: { ...TWO.tree, b: ['b.x'] } });
+    await both(root, box, a, cache); // b@a, c
+    await both(root, box, b, cache); // b@b; b@a is kept one more request
+    // The same root engine, whose result aborts the request when the
+    // composer sorts the labels: after its last check, before it returns.
+    const controller = new AbortController();
+    const late: LayoutEngine = {
+      ...root,
+      capabilities: { ...root.capabilities, labelPlacement: true },
+      async layout(i, c) {
+        const r = await root.layout(i, c);
+        const label = { frame: { x: 0, y: 0, w: 1, h: 1 }, align: 'start', baseline: 'top' };
+        Object.defineProperty(label, 'labelId', { enumerable: true, get: () => (controller.abort(), 'l:a') });
+        return { ...r, labels: [label as LabelPlacement] };
+      },
+    };
+    await composeLayout(late, b, {}, PLAN, registry(late, box), ctx(controller), cache);
+    expect(controller.signal.aborted).toBe(true);
+    expect(await both(root, box, a, cache)).toEqual([]); // b@a is still there
+  });
+
+  it('fix round 1, item 4: a box whose engine calls ctx.measure.layoutRuns or ctx.sublayout is never stored', async () => {
+    const root = column('t.root');
+    for (const use of ['layoutRuns', 'sublayout'] as const) {
+      const base = column('t.box');
+      const impure: LayoutEngine & { calls: (NodeId | null)[] } = {
+        ...base,
+        async layout(i, c) {
+          if (use === 'layoutRuns') c.measure.layoutRuns([], {});
+          else await c.sublayout('t.box', i.scope!).catch(() => undefined);
+          return base.layout(i, c);
+        },
+      };
+      const cache = new LayoutCache();
+      const context: LayoutContext = {
+        ...ctx(),
+        measure: { layoutRuns: () => ({}), layoutRunsAsync: () => Promise.resolve({}) },
+        sublayout: () => Promise.reject(new Error('reserved')),
+      };
+      for (let i = 0; i < 2; i += 1) await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, impure), context, cache);
+      expect(base.calls, use).toEqual(['c', 'b', 'c', 'b']);
+      expect(cache.size, use).toBe(0);
+    }
+  });
+});
+
+describe('fix round 1 (perf/b8-cache), item 5: node ids that are Object.prototype keys', () => {
+  /** Box `b` (`b.x`) with edges to `constructor` and `__proto__`, at the top. */
+  const PROTO: Spec = { tree: { b: ['b.x'], constructor: [], ['__proto__']: [] }, edges: [['b.x', 'constructor'], ['b.x', '__proto__']] };
+  /** `layoutView` with and without the index, which must agree exactly. */
+  const views = (input: LayoutInput, scope: NodeId | null, boxes: ReadonlyMap<NodeId, Size> = new Map()): LayoutInput => {
+    const plain = layoutView(input, scope, boxes);
+    const indexed = layoutView(input, scope, boxes, viewIndex(input.graph));
+    expect(indexed).toStrictEqual(plain);
+    expect(Object.keys(indexed.graph.nodes)).toEqual(Object.keys(plain.graph.nodes));
+    return plain;
+  };
+
+  it("a box's view holds no edge to a node outside it named `constructor` or `__proto__`", () => {
+    const input = inputOf(PROTO);
+    expect(Object.keys(input.graph.nodes)).toEqual(['b', 'constructor', '__proto__', 'b.x']);
+    expect(views(input, n('b')).graph.edges).toEqual([]);
+    expect(views(input, null, new Map([[n('b'), { w: 30, h: 20 }]])).graph.edges).toEqual([]);
+  });
+
+  it('a view holds a node named `__proto__` as its own, in both paths, with its edges', () => {
+    const view = views(inputOf(PROTO), null);
+    expect(Object.getPrototypeOf(view.graph.nodes)).toBe(Object.prototype);
+    expect(Object.keys(view.graph.nodes).sort()).toEqual(['__proto__', 'b', 'b.x', 'constructor']);
+    expect(Object.hasOwn(view.sizing, '__proto__')).toBe(true);
+    expect(view.graph.order).toEqual(['b', 'b.x', 'constructor', '__proto__']);
+    expect(view.graph.edges.map((e) => e.id)).toEqual(['b.x>constructor', 'b.x>__proto__']);
+  });
+
+  it('a duplicate id in graph.order is kept once, at its first place, in both paths', () => {
+    const input = inputOf(BASIC);
+    const order = [...input.graph.order, n('b'), n('a')];
+    const view = views({ ...input, graph: { ...input.graph, order } }, null);
+    expect(view.graph.order).toEqual(input.graph.order);
+    expect(view.graph.meta.nodeCount).toBe(input.graph.order.length);
+  });
+
+  it('a plan that names `toString` or `constructor` when no node has that name is ignored; a box named `constructor` composes', async () => {
+    const root = column('t.root');
+    const box = column('t.box');
+    const result = await composeLayout(root, inputOf(BASIC), {}, plan(['toString', 't.box'], ['constructor', 't.box'], ['b', 't.box']), registry(root, box), ctx());
+    expect(Object.keys(result.nodes)).toEqual(inputOf(BASIC).graph.order);
+    const input = inputOf({ tree: { a: ['a.x'], constructor: ['constructor.x'] } });
+    const boxed = await composeLayout(root, input, {}, plan(['constructor', 't.box']), registry(root, box), ctx());
+    expect(box.calls).toEqual(['b', 'constructor']);
+    expect(Object.keys(boxed.nodes)).toEqual(input.graph.order);
+  });
+});
