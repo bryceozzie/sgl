@@ -2,7 +2,7 @@ import { elkDescriptor } from '@sgl/layout-elk/descriptor';
 import { fixedEngine, gridEngine, radialEngine, treeEngine } from '@sgl/layout-std';
 import { describe, expect, it } from 'vitest';
 import { editOption, engineForm, formValues, withOption } from '../src/state/engine-form.js';
-import { acceptsOption, defaultOptionsFor, optionsForEngine } from '../src/state/engine-options.js';
+import { acceptsOption, defaultOptionsFor, optionsForEngine, optionsForOpening } from '../src/state/engine-options.js';
 
 /** F11 (DD-08 §10, Stage K decision K9): one hand-built form per engine,
  *  DOM-free. `toolbar/EngineOptions.tsx` only renders this. */
@@ -183,5 +183,14 @@ describe('document options (DD-12 H6)', () => {
       nodePlacement: 'BRANDES_KOEPF',
     });
     expect(formValues('sgl.grid', {}, { columns: 3 })).toEqual({ columns: 3, gap: 24, align: 'center' });
+  });
+});
+
+describe('options of a document opened for an engine (fix round 1, item 3)', () => {
+  it('the same engine keeps the editor\'s options; another starts from its own defaults, never the first engine\'s', () => {
+    const grid = { columns: 5 };
+    expect(optionsForOpening('sgl.grid', grid, 'sgl.grid')).toBe(grid);
+    expect(optionsForOpening('sgl.grid', grid, 'sgl.tree')).toEqual(defaultOptionsFor('sgl.tree'));
+    expect(optionsForOpening('sgl.grid', grid, 'sgl.tree')).not.toHaveProperty('columns');
   });
 });
