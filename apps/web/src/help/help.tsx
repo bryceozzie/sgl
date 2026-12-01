@@ -199,7 +199,7 @@ export function Example({ spec, deps }: { readonly spec: ExampleSpec; readonly d
         <button type="button" class="help-copy" onClick={copy}>
           Copy
         </button>
-        <button type="button" class="help-open" disabled={opening} onClick={openAsNew}>
+        <button type="button" class="help-open" aria-disabled={opening ? 'true' : undefined} onClick={openAsNew}>
           Open as new document
         </button>
       </div>

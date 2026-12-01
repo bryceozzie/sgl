@@ -24,7 +24,7 @@ function setup(openExample: HelpDeps['openExample']): { readonly button: HTMLBut
 }
 
 describe('Open as new document (fix round 1, item 4)', () => {
-  it('a double click opens one document; the button is disabled while it is pending, then back', async () => {
+  it('a double click opens one document; the button is marked aria-disabled while it is pending (focus stays), then back', async () => {
     let calls = 0;
     let finish: (opened: boolean) => void = () => undefined;
     const { button, toasts } = setup(() => {
@@ -36,10 +36,10 @@ describe('Open as new document (fix round 1, item 4)', () => {
     expect(calls).toBe(1);
     await Promise.resolve();
     await new Promise((r) => setTimeout(r, 0));
-    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
     finish(true);
     await new Promise((r) => setTimeout(r, 0));
-    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
     expect(toasts).toHaveLength(1);
     button.click();
     expect(calls).toBe(2);
@@ -50,6 +50,6 @@ describe('Open as new document (fix round 1, item 4)', () => {
     button.click();
     await new Promise((r) => setTimeout(r, 0));
     expect(toasts).toEqual(["Couldn't open the example as a new document."]);
-    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
   });
 });
