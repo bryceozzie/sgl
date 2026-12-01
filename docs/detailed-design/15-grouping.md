@@ -10,8 +10,8 @@ optional capability, conformance and a tidiness report), `@sgl/layout-elk` and `
 `DocumentModel`, `LayoutInput` (DD-06 §2), the plan (DD-14 C8). **Outputs:** one `LayoutResult`, as
 today.
 
-**Status: design (2026-12-01), from `main` at `472a926`. Docs only, no code.** Nothing here is
-decided: every ⚑ in §14 waits for the human. The decisions are numbered **G1-G48** (G for grouping;
+**Status: decided (human, 2026-12-01): every ⚑ in §14 accepted as recommended** (design from `main` at
+`472a926`; docs only, no code). The decisions are numbered **G1-G48** (G for grouping;
 DD-14's are cited as "DD-14 C9", DD-12's as "DD-12 N29"). Each has a recommendation and a one-line
 reason in italics. Where this document would change another document, the change is listed in §13
 and made by the branch that implements it; the exceptions are the 07 §2 paragraph, a note in 04 and
@@ -714,7 +714,11 @@ waits for 1 and the human.
 
 ---
 
-## 14. ⚑ Decisions for the human
+## 14. ⚑ Decisions for the human (all accepted as recommended, 2026-12-01)
+
+**Human decision, 2026-12-01:** ⚑1 `@shape: none`; ⚑5 `elk` order `free` by default; ⚑7 post-compaction on the
+root, with the re-baseline of the moved `elk` goldens approved (if the timing budget holds, G39); ⚑2-4, ⚑6, ⚑8 (the
+five codes `SGL3008`, `SGL4030`-`SGL4033`), ⚑9, ⚑10 and ⚑11 (the §9 spec text) accepted as recommended.
 
 **⚑1 (G1, G9): how to write a group without a box.**
 
