@@ -221,9 +221,10 @@ type ScopeOutcome = { readonly ok: true; readonly result: LayoutResult; readonly
  *  With a `cache` (DD-14 C32), a box whose key is cached is not laid out: its
  *  stored outcome is returned, a copy. Only a success is stored, only when
  *  the request was not aborted by the time the box finished, and only
- *  when the engine did not call `ctx.random`, `ctx.measure.layoutRunsAsync` or
- *  `ctx.log`: its result is then a function of the key alone (a random draw
- *  would also depend on the draws before it in the request). */
+ *  when the engine called none of `ctx.random`, `ctx.measure` (either
+ *  member), `ctx.log` and `ctx.sublayout`: its result is then a function of
+ *  the key alone (a random draw would also depend on the draws before it in
+ *  the request; a measurement on the fonts, which the key does not hold). */
 async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, options: Readonly<Record<string, unknown>>, ctx: LayoutContext, cache?: LayoutCache): Promise<ScopeOutcome> {
   if (engine === undefined) return { ok: false, detail: 'not registered in this worker' };
   // A key that cannot be built (fix round 1, item 2) only skips the cache.
@@ -242,7 +243,10 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
             return ctx.random();
           },
           measure: {
-            layoutRuns: (runs, box) => ctx.measure.layoutRuns(runs, box),
+            layoutRuns: (runs, box) => {
+              pure = false;
+              return ctx.measure.layoutRuns(runs, box);
+            },
             layoutRunsAsync: (runs, box) => {
               pure = false;
               return ctx.measure.layoutRunsAsync(runs, box);
@@ -251,6 +255,10 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
           log: (level, message, nodeId) => {
             pure = false;
             ctx.log(level, message, nodeId);
+          },
+          sublayout: (engineId, scope, opts) => {
+            pure = false;
+            return ctx.sublayout(engineId, scope, opts);
           },
         };
   let raw: LayoutResult;

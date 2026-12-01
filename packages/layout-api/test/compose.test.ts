@@ -1042,5 +1042,29 @@ describe('the per-box cache (DD-14 C32)', () => {
     expect(controller.signal.aborted).toBe(true);
     expect(await both(root, box, a, cache)).toEqual([]); // b@a is still there
   });
+
+  it('fix round 1, item 4: a box whose engine calls ctx.measure.layoutRuns or ctx.sublayout is never stored', async () => {
+    const root = column('t.root');
+    for (const use of ['layoutRuns', 'sublayout'] as const) {
+      const base = column('t.box');
+      const impure: LayoutEngine & { calls: (NodeId | null)[] } = {
+        ...base,
+        async layout(i, c) {
+          if (use === 'layoutRuns') c.measure.layoutRuns([], {});
+          else await c.sublayout('t.box', i.scope!).catch(() => undefined);
+          return base.layout(i, c);
+        },
+      };
+      const cache = new LayoutCache();
+      const context: LayoutContext = {
+        ...ctx(),
+        measure: { layoutRuns: () => ({}), layoutRunsAsync: () => Promise.resolve({}) },
+        sublayout: () => Promise.reject(new Error('reserved')),
+      };
+      for (let i = 0; i < 2; i += 1) await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, impure), context, cache);
+      expect(base.calls, use).toEqual(['c', 'b', 'c', 'b']);
+      expect(cache.size, use).toBe(0);
+    }
+  });
 });
 
