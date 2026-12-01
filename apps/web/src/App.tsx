@@ -29,6 +29,7 @@ import { EngineOptions } from './toolbar/EngineOptions.js';
 import { EnginePicker } from './toolbar/EnginePicker.js';
 import { FileMenu, loadFileActions } from './toolbar/FileMenu.js';
 import { ThemePicker } from './toolbar/ThemePicker.js';
+import { optionsForOpening } from './state/engine-options.js';
 import { firstVisitHelp } from './state/first-visit.js';
 import { HelpButton, HelpMount, type HelpDeps, type HelpRequest } from './toolbar/HelpButton.js';
 
@@ -293,7 +294,15 @@ export function App({ boot }: { readonly boot: AppBoot }) {
   }
 
   /** DD-13 P30: an example as a new document, by Open's path; the drawer stays open. */
-  const helpDeps: HelpDeps = { ...app.helpDeps, openExample: async (source, engineId) => view !== null && openRecord(view, { ...newRecord(source), engineId }, true) };
+  const helpDeps: HelpDeps = {
+    ...app.helpDeps,
+    openExample: async (source, engineId) => {
+      if (view === null) return false;
+      const base = newRecord(source);
+      // Another engine's options mean nothing to this one (fix round 1, item 3).
+      return openRecord(view, { ...base, engineId, engineOptions: optionsForOpening(pipeline.engineId.peek(), base.engineOptions, engineId) }, true);
+    },
+  };
 
   function reloadForUpdate(): void {
     // The new version takes over (and this page reloads) once saved.

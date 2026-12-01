@@ -132,6 +132,17 @@ export function defaultOptionsFor(engineId: string): Readonly<Record<string, Opt
 }
 
 /**
+ * The options a new document starts with when opened for `engineId` while the
+ * editor is on `current` with `currentOptions` (help's "Open as new document",
+ * fix round 1, item 3). The same engine keeps the editor's bag; another
+ * engine's options mean nothing to it, so it starts from its own defaults, as
+ * choosing it in Engine ▾ would (DD-08 §10).
+ */
+export function optionsForOpening(current: string, currentOptions: Readonly<Record<string, unknown>>, engineId: string): Readonly<Record<string, unknown>> {
+  return engineId === current ? currentOptions : defaultOptionsFor(engineId);
+}
+
+/**
  * What the layout request carries (fix round 1, item 3): for an engine with a
  * hand-built form, exactly what the form shows — the stored bag normalised by
  * the same rules, every field filled — so an invalid stored value (grid's
