@@ -92,6 +92,26 @@ export interface LayoutInput {
    *  and edge-routing fallbacks alike — neither gets a `StyledGraph`, so this is the
    *  only place a label's pixel size is available (DD-06 §2, §4.1). */
   readonly labelSizes: Readonly<Record<LabelId, Size>>;
+  /**
+   * Where the host wants some ports placed (DD-14 C17): by node, then by port
+   * id, a side and an offset along it. Optional and additive, so `apiVersion`
+   * stays 1, and only ever a hint: an engine that ignores it still draws.
+   *
+   * Set only by the composer (`@sgl/layout-api/compose`) on a view where a
+   * box has **boundary ports**, for an edge that crosses into it (DD-14 C16):
+   * each such port is also in the box's `GraphNode.ports`, with an id no
+   * document can write. An engine that routes and has ports (`elk`) places
+   * the port there and routes to it; the host joins a short leg inside.
+   */
+  readonly portPositions?: Readonly<Record<NodeId, Readonly<Record<string, PortPosition>>>>;
+}
+
+/** A port's place on its node's frame (DD-14 C17): `offset` is in px from the
+ *  side's start, the left end of `north` and `south` and the top of `east`
+ *  and `west`. */
+export interface PortPosition {
+  readonly side: 'north' | 'south' | 'east' | 'west';
+  readonly offset: number;
 }
 
 /**

@@ -237,6 +237,36 @@ describe('toElkGraph (DD-06 §6.1)', () => {
     });
   });
 
+  it('maps portPositions (DD-14 C17) to FIXED_POS and each port\'s x/y on its side; a port without one is spread on its side', () => {
+    const base = layoutInputForSource('box: {\n  @ports: { a: west, b: west, c: north }\n}\nother: "Other"\n');
+    const box = asNodeId('box');
+    const size = leafSize(base.sizing[box]!);
+    const input: LayoutInput = {
+      ...base,
+      graph: {
+        ...base.graph,
+        nodes: { ...base.graph.nodes, [box]: { ...base.graph.nodes[box]!, ports: [...base.graph.nodes[box]!.ports, { id: '#0' as never, side: 'south' }, { id: '#1' as never, side: 'east' }] } },
+      },
+      portPositions: { [box]: { '#0': { side: 'south', offset: 12 }, '#1': { side: 'east', offset: 9 }, c: { side: 'north', offset: 5 } } },
+    };
+    const graph = toElkGraph(input, opts(), METRICS);
+    const elk = findElk(graph, 'box');
+    expect(elk.layoutOptions?.['elk.portConstraints']).toBe('FIXED_POS');
+    expect(elk.ports?.map((p) => [p.id, p.x, p.y, p.layoutOptions?.['elk.port.side']])).toEqual([
+      // `a` and `b` have no position: evenly on their side, in order.
+      [portId(box, 'a' as never), 0, size.h / 3, 'WEST'],
+      [portId(box, 'b' as never), 0, (2 * size.h) / 3, 'WEST'],
+      [portId(box, 'c' as never), 5, 0, 'NORTH'],
+      [portId(box, '#0' as never), 12, size.h, 'SOUTH'],
+      [portId(box, '#1' as never), size.w, 9, 'EAST'],
+    ]);
+    // Positions win over a `portConstraints` hint; a node without any is as before.
+    expect(findElk(graph, 'other').layoutOptions).toBeUndefined();
+    const hinted = toElkGraph({ ...input, graph: { ...input.graph, nodes: { ...input.graph.nodes, [box]: { ...input.graph.nodes[box]!, config: { layout: { portConstraints: 'FREE' } } } } } }, opts(), METRICS);
+    expect(findElk(hinted, 'box').layoutOptions?.['elk.portConstraints']).toBe('FIXED_POS');
+    expect(findElk(toElkGraph(base, opts(), METRICS), 'box').ports?.every((p) => p.x === undefined && p.y === undefined)).toBe(true);
+  });
+
   it('puts every edge on the root (valid under INCLUDE_CHILDREN) and leaves out hidden nodes and edges', () => {
     const input = layoutInputFor('hidden.sgl');
     const graph = toElkGraph(input, opts(), METRICS);

@@ -412,6 +412,24 @@ describe('elk options reach ELK', () => {
   });
 });
 
+describe('portPositions reach ELK (DD-14 C17)', () => {
+  it('a positioned port is where the input put it, and the edge to it ends there, inside a plain container too', async () => {
+    const base = layoutInputForSource('a: "A"\nk: {\n  q: "Q"\n  b: "B"\n}\na -> k.q\n');
+    const b = asNodeId('k.b');
+    const port = '#0' as never;
+    const edge = { ...base.graph.edges[0]!, to: { node: b, port }, directed: 'none' as const };
+    const input: LayoutInput = {
+      ...base,
+      graph: { ...base.graph, nodes: { ...base.graph.nodes, [b]: { ...base.graph.nodes[b]!, ports: [{ id: port, side: 'north' }] } }, edges: [edge] },
+      portPositions: { [b]: { [port]: { side: 'north', offset: 7 } } },
+    };
+    const raw = await engineOutput(input);
+    const frame = raw.nodes[b]!.frame;
+    expect(raw.nodes[b]!.ports![port]!.point).toEqual({ x: frame.x + 7, y: frame.y });
+    expect(raw.edges[edge.id]!.end).toEqual({ x: frame.x + 7, y: frame.y });
+  });
+});
+
 describe('errors are values', () => {
   it('an ELK exception reaches the host as SGL4011 through the worker runtime, never an uncaught throw', async () => {
     const base = layoutInputFor('chains.sgl');

@@ -161,18 +161,27 @@ export function toElkGraph(input: LayoutInput, options: ElkOptions, metrics: Res
     // ELK leaves the band `elk.padding.top` reserves, and `fromElkGraph`
     // puts the title in it, top-left (DD-06 §4.1, §6.1).
     const labels = label === null || node.labelId === null || isContainer ? [] : [nodeLabel(node.labelId, label, sizing)];
-    const ports = node.ports.map((p) => ({
-      id: portId(id, p.id),
-      width: 0,
-      height: 0,
-      layoutOptions: { 'elk.port.side': PORT_SIDE[p.side] ?? 'EAST' },
-    }));
+    // DD-14 C17: a leaf with positioned ports (a box's boundary ports) is
+    // `FIXED_POS`, each port at its offset on its side; ELK keeps them there,
+    // under INCLUDE_CHILDREN too (`spike-ports.test.ts`). `FIXED_POS` needs
+    // every port placed, so one without a position is spread on its side.
+    const placed = !isContainer && input.portPositions !== undefined && Object.hasOwn(input.portPositions, id) ? input.portPositions[id] : undefined;
+    const box = placed === undefined ? undefined : leafSize(sizing);
+    const ports = node.ports.map((p) => {
+      const port = { id: portId(id, p.id), width: 0, height: 0, layoutOptions: { 'elk.port.side': PORT_SIDE[p.side] ?? 'EAST' } };
+      if (box === undefined) return port;
+      const along = p.side === 'north' || p.side === 'south' ? box.w : box.h;
+      const same = node.ports.filter((q) => q.side === p.side && !Object.hasOwn(placed!, q.id));
+      const offset = Object.hasOwn(placed!, p.id) ? placed![p.id]!.offset : (along * (same.indexOf(p) + 1)) / (same.length + 1);
+      return { ...port, ...portXY(p.side, offset, box) };
+    });
     const hints = hintsOf(node.config);
     const nodeOptions: Record<string, string> = {};
     const hinted = hints['portConstraints'];
     // DD-06 §6's enum; an unknown value is skipped (fix round 1, item 4).
     const constraints = typeof hinted === 'string' && (ELK_PORT_CONSTRAINTS as readonly string[]).includes(hinted) ? hinted : undefined;
-    if (constraints !== undefined) nodeOptions['elk.portConstraints'] = constraints;
+    if (box !== undefined && ports.length > 0) nodeOptions['elk.portConstraints'] = 'FIXED_POS';
+    else if (constraints !== undefined) nodeOptions['elk.portConstraints'] = constraints;
     else if (ports.length > 0) nodeOptions['elk.portConstraints'] = 'FIXED_SIDE';
 
     if (isContainer) {
@@ -247,6 +256,14 @@ function toElkEdge(input: LayoutInput, edge: GraphEdge): ElkEdge {
         : [{ text: edge.labelId, width: labelSize.w, height: labelSize.h, layoutOptions: { 'elk.edgeLabels.placement': 'CENTER' } }],
     ...(typeof priority === 'number' && Number.isFinite(priority) && { layoutOptions: { 'elk.layered.priority.direction': num(priority) } }),
   };
+}
+
+/** A zero-size port's `x`/`y` relative to its node (ELK's frame of
+ *  reference), `offset` along `side` from its start (DD-14 C17). */
+function portXY(side: string, offset: number, size: Size): { x: number; y: number } {
+  if (side === 'north') return { x: offset, y: 0 };
+  if (side === 'south') return { x: offset, y: size.h };
+  return { x: side === 'west' ? 0 : size.w, y: offset };
 }
 
 /** `fixed ?? clamp(intrinsic, min, max)`, per axis (DD-06 §6.1). */
