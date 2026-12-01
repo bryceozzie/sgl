@@ -332,7 +332,13 @@ export function HelpView({ request, deps }: { readonly request: HelpRequest; rea
     if (want === 'search') el.querySelector<HTMLInputElement>('.help-search')?.focus();
     else if (want === 'heading') {
       const h = el.querySelector<HTMLElement>('.help-entry-title');
-      if (h === null) return; // not rendered yet: the content is still loading
+      if (h === null) {
+        // Still loading: keep the request. Loaded, and no such entry (the
+        // home shows instead): drop it, so it cannot fire at a later heading
+        // (fix round 1, item 5).
+        if (table !== null) focusNext.current = null;
+        return;
+      }
       h.focus();
     } else el.querySelector<HTMLButtonElement>(`.help-result[data-id="${CSS.escape(want.result)}"]`)?.focus();
     focusNext.current = null;
