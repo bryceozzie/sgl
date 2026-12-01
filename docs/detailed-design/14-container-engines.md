@@ -810,10 +810,11 @@ measurement.
      equal (C32). `-0`, `undefined` and non-finite numbers are encoded apart from `0`, a missing
      key and `null`. Keys are content, compared in full; never object identity across requests.
      An entry for a 10-node box is ~25 kB by the bound's estimate.
-   - **What is stored:** a box whose engine succeeded and passed the view's checks, and whose
-     engine did not call `ctx.random`, `ctx.log` or `ctx.measure.layoutRunsAsync` (then its
-     result is a function of the key alone; a draw from the request's seeded `random` would also
-     depend on the draws before it). A failed or dissolved box (C28), and the root's layer, are
+   - **What is stored:** a box whose engine succeeded and passed the view's checks, whose
+     request was not aborted when it finished, and whose engine called none of `ctx.random`,
+     `ctx.log`, `ctx.measure` (either member) and `ctx.sublayout` (then its result is a function
+     of the key alone; a draw from the request's seeded `random` would also depend on the draws
+     before it). Only the fields the composer uses are stored (fix round 1). A failed or dissolved box (C28), and the root's layer, are
      never cached: the root's view changes with almost any edit, and it is laid out every time.
      Values go in and come out as `structuredClone` copies.
    - **Policy: the last two finished requests** (C32, the A9 import cache's rule): when a request
@@ -879,6 +880,37 @@ measurement.
 
 **Deviations.** `viewIndex` (item 2) is new; C32's key is wider than written (item 1); the root's
 layer is not cached.
+
+**Fix round 1** (review of `2b809ba`; each fix its own commit, its test failing first).
+
+1. **`ctx.signal` is an input the key does not hold.** An engine may return a cheaper valid
+   result once its request is aborted; it was stored and served to a later identical request. A
+   box is stored only when the signal is not aborted when it finishes.
+2. **Storing could fail a request that succeeds uncached.** `structuredClone` and
+   `JSON.stringify` of the whole result, and of the key, threw on a function, Symbol, BigInt or
+   cycle, outside `runScope`'s `try` (`SGL4011`). The cache now stores only `bounds`, `nodes`,
+   `edges`, `labels` and `notes` (what the composer reads; an engine's extra keys, `diagnostics`
+   and `layers` are dropped there anyway), and a key or entry that cannot be built skips the
+   cache for that box. Both reject what is not plain data (`plainOnly`): JSON writes a `Map` or a
+   class instance as `{}`, so a plan's `{ m: new Map(…) }` (structured clone carries it) would
+   have shared a key with `{ m: new Map() }`.
+3. **A late abort aged the cache.** A request aborted after its last check (`finish()` ran
+   whenever `composeLayout` returned) now ends no generation, as one stopped part-way does not.
+4. **Impurity.** The sync `ctx.measure.layoutRuns` was exempt and `ctx.sublayout` was not wrapped.
+   Both now prevent storing, as item 1's rule says: in the worker both reject, but a host that
+   answers `layoutRuns` measures with the fonts, which the key does not hold.
+5. **Ids that are `Object.prototype` keys** (predates the cache). `present()` tested `nodes[id]`
+   on a plain object, so an edge to a node outside the view named `constructor` (or `toString`,
+   `__proto__`) was kept in the view; a node named `__proto__` set the view's prototype; a plan
+   naming `constructor` with no such node threw a `TypeError` (`SGL4011`). Every lookup and write
+   by id in `compose.ts` is now of an own property (`getOwn`, `setOwn`); `viewIndex` and the
+   plain path agree for such ids and keep a duplicate id in `graph.order` once, at its first
+   place. The helpers the composer calls (`mapGeometry`, `checkResult`, the fallbacks) still
+   index plain objects by id: 07 §2.1 F37.
+
+Tests: 5 more units in `layout-api/test/compose.test.ts`, and one existing expectation changed
+(a box laid out after its request's abort is no longer stored). No golden changed. Core
+181 150 B (unchanged); the lazy compose chunk 4.78 → 5.15 kB gzipped.
 
 ---
 
