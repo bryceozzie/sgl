@@ -32,6 +32,11 @@
  * at the next boundary (C27). No clock, no `ctx.random` of its own; every
  * traversal is ordered by `graph.order` (C31).
  *
+ * **The per-box cache** (`LayoutCache`, C32, `perf/b8-cache`): in the worker,
+ * a box whose view, options and engine are unchanged since one of the last
+ * two requests reuses its result instead of running its engine again, so a
+ * keystroke re-lays out only the boxes it changed (and the root's layer).
+ *
  * **Branch 1 (`feat/b8-compose`):** crossing edges are straight end to end
  * under every parent (DD-14 C13's option (a)); the boundary ports and legs
  * are branch 3's. Nothing in the app calls this yet: the plan, the protocol
@@ -77,11 +82,52 @@ function wellFormedPlan(plan: unknown): boolean {
   );
 }
 
+/** `rec[key]` only if `rec` has `key` as its own property (fix round 1,
+ *  item 5): ids are text from the document or the worker's message, and a
+ *  plain object answers `constructor`, `toString` or `__proto__` from its
+ *  prototype. */
+function getOwn<K extends string, T>(rec: Readonly<Record<K, T>>, key: K): T | undefined {
+  return Object.hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+/** `rec[key] = value` as an own property, even for `__proto__`, which plain
+ *  assignment would make the object's prototype instead. */
+function setOwn<K extends string, T>(rec: Record<K, T>, key: K, value: T): void {
+  if (key === '__proto__') Object.defineProperty(rec, key, { value, enumerable: true, writable: true, configurable: true });
+  else rec[key] = value;
+}
+
 /** A box's leaf sizing in its parent's view (C24): fixed at its own engine's
  *  size, with a leaf's insets (no title band: the title is already placed). */
 function boxSizing(sizing: NodeSizing | undefined, size: Size): NodeSizing {
   const inset = sizing?.contentInset ?? ([0, 0, 0, 0] as const);
   return { intrinsic: size, fixed: size, contentInset: inset, padding: inset };
+}
+
+/** Lookups over one graph that `layoutView` reuses across a request's views:
+ *  each node's first position in `graph.order`, and the indices in
+ *  `graph.edges` of the edges at each node. */
+export interface ViewIndex {
+  readonly position: ReadonlyMap<NodeId, number>;
+  readonly incident: ReadonlyMap<NodeId, readonly number[]>;
+}
+
+export function viewIndex(graph: SemanticGraph): ViewIndex {
+  const position = new Map<NodeId, number>();
+  graph.order.forEach((id, i) => {
+    if (!position.has(id)) position.set(id, i);
+  });
+  const incident = new Map<NodeId, number[]>();
+  const add = (id: NodeId, i: number): void => {
+    const list = incident.get(id);
+    if (list === undefined) incident.set(id, [i]);
+    else list.push(i);
+  };
+  graph.edges.forEach((e, i) => {
+    add(e.from.node, i);
+    if (e.to.node !== e.from.node) add(e.to.node, i);
+  });
+  return { position, incident };
 }
 
 /**
@@ -99,9 +145,18 @@ function boxSizing(sizing: NodeSizing | undefined, size: Size): NodeSizing {
  *   counts as present, a port on the scope node does not), except a self-loop
  *   on the scope node, which belongs to its parent's view (the box's outside).
  *   Every other edge crosses a boundary and is drawn after composition.
- * - **Order:** `graph.order`, filtered in place (so traversal is unchanged).
+ * - **Order:** `graph.order`, filtered in place (so traversal is unchanged),
+ *   each id once, at its first place.
+ *
+ * Every lookup by id is of an own property (`getOwn`, `setOwn`), so a node
+ * named `constructor` or `__proto__` is no different (fix round 1, item 5).
+ *
+ * With an `index` of `input.graph` (`viewIndex`), the edges and the order are
+ * found from the view's own nodes instead of by a pass over the whole graph:
+ * the same view, in time proportional to it (`perf/b8-cache`: 200 views of
+ * a 2 000-node document took ~150 ms without it).
  */
-export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: ReadonlyMap<NodeId, Size>): LayoutInput {
+export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: ReadonlyMap<NodeId, Size>, index?: ViewIndex): LayoutInput {
   const { graph } = input;
   const nodes: Record<NodeId, GraphNode> = {};
   const sizing: Record<NodeId, NodeSizing> = {};
@@ -109,22 +164,22 @@ export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: Read
   const labelSizes: Record<LabelId, Size> = {};
   const addLabel = (id: LabelId | null): void => {
     if (id === null) return;
-    const spec = graph.labels[id];
+    const spec = getOwn(graph.labels, id);
     if (spec === undefined) return;
-    labels[id] = spec;
-    const size = input.labelSizes[id];
-    if (size !== undefined) labelSizes[id] = size;
+    setOwn(labels, id, spec);
+    const size = getOwn(input.labelSizes, id);
+    if (size !== undefined) setOwn(labelSizes, id, size);
   };
 
   const stack: NodeId[] = [];
   if (scope === null) {
     for (let i = graph.rootChildren.length - 1; i >= 0; i -= 1) stack.push(graph.rootChildren[i]!);
   } else {
-    const node = graph.nodes[scope];
+    const node = getOwn(graph.nodes, scope);
     if (node !== undefined) {
-      nodes[scope] = { ...node, parent: null, ports: [] };
-      const s = input.sizing[scope];
-      if (s !== undefined) sizing[scope] = s;
+      setOwn(nodes, scope, { ...node, parent: null, ports: [] });
+      const s = getOwn(input.sizing, scope);
+      if (s !== undefined) setOwn(sizing, scope, s);
       addLabel(node.labelId);
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
     }
@@ -132,26 +187,45 @@ export function layoutView(input: LayoutInput, scope: NodeId | null, boxes: Read
   // Iterative (DD-12 N28): a document may nest deeper than the call stack.
   while (stack.length > 0) {
     const id = stack.pop()!;
-    const node = graph.nodes[id];
+    const node = getOwn(graph.nodes, id);
     if (node === undefined) continue;
     const box = boxes.get(id);
     if (box !== undefined) {
-      nodes[id] = { ...node, children: [], labelId: null };
-      sizing[id] = boxSizing(input.sizing[id], box);
+      setOwn(nodes, id, { ...node, children: [], labelId: null });
+      setOwn(sizing, id, boxSizing(getOwn(input.sizing, id), box));
       continue;
     }
-    nodes[id] = node;
-    const s = input.sizing[id];
-    if (s !== undefined) sizing[id] = s;
+    setOwn(nodes, id, node);
+    const s = getOwn(input.sizing, id);
+    if (s !== undefined) setOwn(sizing, id, s);
     addLabel(node.labelId);
     for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
   }
 
-  const present = (end: GraphEdge['from']): boolean => nodes[end.node] !== undefined && !(end.node === scope && end.port !== undefined);
-  const edges = graph.edges.filter((e) => present(e.from) && present(e.to) && !(e.from.node === scope && e.to.node === scope));
+  const present = (end: GraphEdge['from']): boolean => Object.hasOwn(nodes, end.node) && !(end.node === scope && end.port !== undefined);
+  const keep = (e: GraphEdge): boolean => present(e.from) && present(e.to) && !(e.from.node === scope && e.to.node === scope);
+  let edges: GraphEdge[];
+  let order: NodeId[];
+  if (index === undefined) {
+    edges = graph.edges.filter(keep);
+    const seen = new Set<NodeId>();
+    order = graph.order.filter((id) => {
+      if (seen.has(id) || !Object.hasOwn(nodes, id)) return false;
+      seen.add(id);
+      return true;
+    });
+  } else {
+    // The same two lists from the view's own nodes, not the whole graph's:
+    // an edge the view keeps has its source in the view, and `graph.order`'s
+    // positions sort the nodes back into its order.
+    const ids = Object.keys(nodes) as NodeId[];
+    const at = new Set<number>();
+    for (const id of ids) for (const i of index.incident.get(id) ?? []) at.add(i);
+    edges = [...at].sort((a, b) => a - b).map((i) => graph.edges[i]!).filter(keep);
+    order = ids.filter((id) => index.position.has(id)).sort((a, b) => index.position.get(a)! - index.position.get(b)!);
+  }
   for (const e of edges) addLabel(e.labelId);
 
-  const order = graph.order.filter((id) => nodes[id] !== undefined);
   const view: SemanticGraph = {
     ...graph,
     nodes,
@@ -168,12 +242,54 @@ type ScopeOutcome = { readonly ok: true; readonly result: LayoutResult; readonly
 
 /** One scope's engine on its view, the worker's sequence (DD-06 §3):
  *  `layout -> applyHostFallbacks`, then checked against the view. An abort is
- *  not a failure: it propagates. */
-async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, options: Readonly<Record<string, unknown>>, ctx: LayoutContext): Promise<ScopeOutcome> {
+ *  not a failure: it propagates.
+ *
+ *  With a `cache` (DD-14 C32), a box whose key is cached is not laid out: its
+ *  stored outcome is returned, a copy. Only a success is stored, only when
+ *  the request was not aborted by the time the box finished, and only
+ *  when the engine called none of `ctx.random`, `ctx.measure` (either
+ *  member), `ctx.log` and `ctx.sublayout`: its result is then a function of
+ *  the key alone (a random draw would also depend on the draws before it in
+ *  the request; a measurement on the fonts, which the key does not hold). */
+async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, options: Readonly<Record<string, unknown>>, ctx: LayoutContext, cache?: LayoutCache): Promise<ScopeOutcome> {
   if (engine === undefined) return { ok: false, detail: 'not registered in this worker' };
+  // A key that cannot be built (fix round 1, item 2) only skips the cache.
+  const key = cache === undefined ? undefined : cacheKey(engine, view, options, ctx.metrics);
+  const hit = key === undefined ? undefined : cache?.lookup(key, view);
+  if (hit !== undefined) return { ok: true, result: structuredClone(hit.result), determinism: hit.determinism };
+  let pure = true;
+  const scoped: LayoutContext =
+    cache === undefined
+      ? { ...ctx, options }
+      : {
+          ...ctx,
+          options,
+          random: () => {
+            pure = false;
+            return ctx.random();
+          },
+          measure: {
+            layoutRuns: (runs, box) => {
+              pure = false;
+              return ctx.measure.layoutRuns(runs, box);
+            },
+            layoutRunsAsync: (runs, box) => {
+              pure = false;
+              return ctx.measure.layoutRunsAsync(runs, box);
+            },
+          },
+          log: (level, message, nodeId) => {
+            pure = false;
+            ctx.log(level, message, nodeId);
+          },
+          sublayout: (engineId, scope, opts) => {
+            pure = false;
+            return ctx.sublayout(engineId, scope, opts);
+          },
+        };
   let raw: LayoutResult;
   try {
-    raw = await engine.layout(view, { ...ctx, options });
+    raw = await engine.layout(view, scoped);
   } catch (err) {
     if (ctx.signal.aborted) throw err;
     return { ok: false, detail: err instanceof Error ? err.message : String(err) };
@@ -188,7 +304,185 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
     invalid ||= code === 'SGL4002';
   });
   if (invalid) return { ok: false, detail: 'returned invalid geometry' };
+  // `ctx.signal` is an input the key does not hold: an engine may return a
+  // cheaper result once its request is aborted (fix round 1, item 1).
+  if (pure && !ctx.signal.aborted && key !== undefined) cache?.store(key, view, result, engine.capabilities.determinism);
   return { ok: true, result, determinism: engine.capabilities.determinism };
+}
+
+// ---------------------------------------------------------------------------
+// The per-box cache (DD-14 C32; `perf/b8-cache`).
+// ---------------------------------------------------------------------------
+
+interface CacheEntry {
+  /** The box's checked result on its view (after the host fallbacks), before
+   *  the composer moves it: a copy of the fields the composer uses
+   *  (`store`). Never handed out: `runScope` returns a copy. */
+  readonly result: LayoutResult;
+  readonly determinism: string;
+  /** The view's node and edge spans, kept only when the result has notes: a
+   *  note's span is the one place a result can carry a span (`fixed`'s
+   *  `SGL4020`), so only then must the spans match too. */
+  readonly spans: string | undefined;
+  /** Estimated size in bytes: the key, the result's JSON and the spans, two
+   *  bytes a character. */
+  readonly bytes: number;
+  /** The generation of the last request that used it. */
+  used: number;
+}
+
+/** The cache's bounds (DD-14 C32): at most this many boxes, and this many
+ *  bytes by `CacheEntry.bytes`. n2000's 200 boxes take ~400 entries (two
+ *  generations) and ~4 MB. */
+export interface LayoutCacheLimits {
+  readonly entries: number;
+  readonly bytes: number;
+}
+
+export const LAYOUT_CACHE_LIMITS: LayoutCacheLimits = { entries: 2_000, bytes: 32 * 1024 * 1024 };
+
+/**
+ * Each box's laid-out result, by its **key** (`cacheKey`): everything its
+ * engine and the host fallbacks read (the engine's id, version, API version
+ * and capabilities, the box's options, the theme's metrics, and its whole
+ * view: nodes, sizes (an inner box's included), labels and their measured
+ * sizes, edges, order), as exact JSON. Spans are left out, so an edit
+ * elsewhere in the text, which moves every span after it, does not miss (a
+ * result with notes also keeps its spans, and a hit needs them equal). Keys
+ * are content, compared in full; never object identity across requests.
+ *
+ * **Policy: the last two requests** (C32, the A9 import cache's rule). An
+ * entry used by a request that ran to the end, or by the one before it, is
+ * kept; the rest are dropped when a request finishes. A superseded request
+ * that stopped part-way ends no generation, so fast typing does not age out
+ * the boxes it never reached. One edit at a time changes one box's key, and
+ * the old entry stays one more generation (typing a character and deleting it
+ * hits). **When full, a new entry is not stored** rather than evicting one
+ * not yet reached in this request: a request scans its boxes in the same
+ * order every time, and any recency policy over a scan larger than the cache
+ * misses on every box (07 §2.1 F24's lesson with an LRU); keeping what is in
+ * gives a larger document its partial hits.
+ *
+ * The cache is cleared when the document's own engine changes, and lives in
+ * the worker's lazy `compose` chunk (`composeInWorker`), so a respawned worker
+ * starts with an empty one.
+ */
+export class LayoutCache {
+  readonly #entries = new Map<string, CacheEntry>();
+  #bytes = 0;
+  #generation = 0;
+  #root: string | undefined;
+  /** Boxes found, and laid out, since the cache was made (for tests and the bench). */
+  hits = 0;
+  misses = 0;
+
+  constructor(readonly limits: LayoutCacheLimits = LAYOUT_CACHE_LIMITS) {}
+
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  clear(): void {
+    this.#entries.clear();
+    this.#bytes = 0;
+  }
+
+  /** A request begins, laid out under `root` (its engine's id and version). */
+  begin(root: string): void {
+    if (this.#root !== root) this.clear();
+    this.#root = root;
+  }
+
+  lookup(key: string, view: LayoutInput): CacheEntry | undefined {
+    const entry = this.#entries.get(key);
+    if (entry !== undefined && (entry.spans === undefined || entry.spans === spansOf(view))) {
+      entry.used = this.#generation;
+      this.hits += 1;
+      return entry;
+    }
+    this.misses += 1;
+    return undefined;
+  }
+
+  /** Stores a copy of the fields of `result` the composer uses (fix round 1,
+   *  item 2): an engine's extra keys, `diagnostics` and `layers` are dropped
+   *  by the composer, so they are not stored. A result whose kept fields are
+   *  not plain data (a function, a Symbol, a BigInt, a cycle, a `Map`, ...)
+   *  is not stored: it is laid out again next time, never a failed request. */
+  store(key: string, view: LayoutInput, result: LayoutResult, determinism: string): void {
+    const { bounds, nodes, edges, labels, notes } = result;
+    const kept: LayoutResult = { bounds, nodes, edges, labels, ...(notes !== undefined && { notes }) };
+    let json: string;
+    let copy: LayoutResult;
+    try {
+      json = JSON.stringify(kept, plainOnly);
+      copy = structuredClone(kept);
+    } catch {
+      return;
+    }
+    const spans = (notes?.length ?? 0) > 0 ? spansOf(view) : undefined;
+    const bytes = 2 * (key.length + json.length + (spans?.length ?? 0));
+    const old = this.#entries.get(key);
+    const total = this.#bytes - (old?.bytes ?? 0) + bytes;
+    if ((old === undefined && this.#entries.size >= this.limits.entries) || total > this.limits.bytes) return;
+    this.#entries.set(key, { result: copy, determinism, spans, bytes, used: this.#generation });
+    this.#bytes = total;
+  }
+
+  /** A request ran to the end: drop what neither it nor the one before used. */
+  finish(): void {
+    for (const [key, entry] of this.#entries) {
+      if (entry.used >= this.#generation - 1) continue;
+      this.#entries.delete(key);
+      this.#bytes -= entry.bytes;
+    }
+    this.#generation += 1;
+  }
+}
+
+/** A `JSON.stringify` replacer that throws on anything but plain data: JSON
+ *  would drop a function or a Symbol, or write a `Map` or a class instance
+ *  as `{}` (fix round 1, item 2). A null-prototype object is plain. */
+function plainOnly(this: unknown, k: string, v: unknown): unknown {
+  const raw = (this as Record<string, unknown>)[k];
+  if (typeof raw === 'function' || typeof raw === 'symbol') throw new TypeError('not plain data');
+  if (typeof raw === 'object' && raw !== null) {
+    const proto = Object.getPrototypeOf(raw) as unknown;
+    if ((proto !== Object.prototype && proto !== Array.prototype && proto !== null) || Object.getOwnPropertySymbols(raw).length > 0) throw new TypeError('not plain data');
+  }
+  return v;
+}
+
+/** A box's cache key (`LayoutCache`): exact JSON of everything that decides
+ *  its result, its nodes' and edges' spans left out. `-0`, `undefined` and
+ *  non-finite numbers are kept apart from `0`, a missing key and `null`, and a
+ *  string that starts with the marker is escaped, so two different inputs
+ *  never share a key. Anything JSON cannot write exactly (`plainOnly`, a
+ *  BigInt, a cycle) gives no key: the box is not cached (fix round 1, item 2). */
+function cacheKey(engine: LayoutEngine, view: LayoutInput, options: Readonly<Record<string, unknown>>, metrics: LayoutContext['metrics']): string | undefined {
+  try {
+    const own = new Set<unknown>(view.graph.edges);
+    for (const id of Object.keys(view.graph.nodes)) own.add(view.graph.nodes[id as NodeId]);
+    return JSON.stringify([engine.id, engine.version, engine.apiVersion, engine.capabilities, options, metrics, view], function (this: unknown, k: string, v: unknown) {
+      plainOnly.call(this, k, v);
+      if (k === 'span' && own.has(this)) return undefined;
+      if (typeof v === 'number') return Object.is(v, -0) ? '\u0000-0' : Number.isFinite(v) ? v : `\u0000${v}`;
+      if (v === undefined) return '\u0000u';
+      return typeof v === 'string' && v.startsWith('\u0000') ? `\u0000${v}` : v;
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Every node's and edge's span in a view, as one string. */
+function spansOf(view: LayoutInput): string {
+  const { nodes, edges } = view.graph;
+  return JSON.stringify([Object.keys(nodes).sort().map((id) => nodes[id as NodeId]!.span), edges.map((e) => e.span)]);
 }
 
 function checkAbort(signal: AbortSignal): void {
@@ -220,6 +514,11 @@ function moved(result: LayoutResult, dx: number, dy: number, snap: boolean): Lay
  * The result is raw, as an engine's is after the host fallbacks: the caller
  * validates it against the full graph and quantizes it (`host.ts`,
  * `runHostSequence`).
+ *
+ * With a `cache` (DD-14 C32; the worker's is `composeInWorker`'s), a box
+ * whose key is cached reuses its stored result instead of running its engine;
+ * the composed result is byte for byte what it is without one. The root's
+ * layer is always laid out.
  */
 export async function composeLayout(
   root: LayoutEngine,
@@ -228,25 +527,28 @@ export async function composeLayout(
   plan: LayoutPlan,
   engines: (id: string) => LayoutEngine | undefined,
   ctx: LayoutContext,
+  cache?: LayoutCache,
 ): Promise<LayoutResult> {
   // A malformed plan fails the request with one fixed reason (the worker
   // posts it; the host's SGL4011), never a raw TypeError.
   if (!wellFormedPlan(plan)) throw new Error('the request carried a malformed plan');
+  cache?.begin(`${root.id}@${root.version}`);
   const { graph } = input;
+  const index = viewIndex(graph);
 
   // 1. The boundaries: visible scopes with a visible child, one per node, in
   //    graph.order.
   const byNode = new Map<NodeId, LayoutScope>();
   for (const s of plan) {
-    const node = graph.nodes[s.node];
+    const node = getOwn(graph.nodes, s.node);
     if (node === undefined || node.hidden || byNode.has(s.node)) continue;
-    if (!node.children.some((c) => graph.nodes[c]?.hidden === false)) continue;
+    if (!node.children.some((c) => getOwn(graph.nodes, c)?.hidden === false)) continue;
     byNode.set(s.node, s);
   }
   const boundaries = graph.order.filter((id) => byNode.has(id));
   const active = new Set<NodeId>(boundaries);
   const enclosing = (id: NodeId): NodeId | null => {
-    for (let at = graph.nodes[id]?.parent ?? null; at !== null; at = graph.nodes[at]?.parent ?? null) if (active.has(at)) return at;
+    for (let at = getOwn(graph.nodes, id)?.parent ?? null; at !== null; at = getOwn(graph.nodes, at)?.parent ?? null) if (active.has(at)) return at;
     return null;
   };
 
@@ -267,11 +569,11 @@ export async function composeLayout(
   const runLayer = async (scope: NodeId | null, engine: LayoutEngine | undefined, opts: Readonly<Record<string, unknown>>): Promise<{ readonly view: LayoutInput; readonly outcome: ScopeOutcome }> => {
     for (;;) {
       const boxes = innerBoxes(graph, scope, sizes, active);
-      const view = layoutView(input, scope, boxes);
-      const outcome = await runScope(engine, view, opts, ctx);
+      const view = layoutView(input, scope, boxes, index);
+      const outcome = await runScope(engine, view, opts, ctx, cache);
       if (!outcome.ok) return { view, outcome };
       const resized = [...boxes].filter(([id, size]) => {
-        const f = outcome.result.nodes[id]?.frame;
+        const f = getOwn(outcome.result.nodes, id)?.frame;
         return f !== undefined && (Math.abs(f.w - size.w) > 1 / 64 || Math.abs(f.h - size.h) > 1 / 64);
       });
       if (resized.length === 0) return { view, outcome };
@@ -283,11 +585,12 @@ export async function composeLayout(
     const id = boundaries[i]!;
     const scope = byNode.get(id)!;
     const { view, outcome } = await runLayer(id, engines(scope.engine), scope.options);
-    const frame = outcome.ok ? outcome.result.nodes[id]?.frame : undefined;
+    const frame = outcome.ok ? getOwn(outcome.result.nodes, id)?.frame : undefined;
     if (outcome.ok && frame !== undefined) {
       const local = moved(outcome.result, -frame.x, -frame.y, outcome.determinism === 'quantized');
       stored.set(id, local);
-      sizes.set(id, { w: local.nodes[id]!.frame.w, h: local.nodes[id]!.frame.h });
+      const own = getOwn(local.nodes, id)!.frame;
+      sizes.set(id, { w: own.w, h: own.h });
       for (const e of view.graph.edges) assigned.add(e.id);
       continue;
     }
@@ -302,11 +605,11 @@ export async function composeLayout(
   let rootRaw: LayoutResult;
   for (;;) {
     const boxes = innerBoxes(graph, null, sizes, active);
-    rootView = layoutView(input, null, boxes);
+    rootView = layoutView(input, null, boxes, index);
     rootRaw = await root.layout(rootView, { ...ctx, options });
     if (describeShapeError(rootRaw) !== null) return rootRaw;
     const resized = [...boxes].filter(([id, size]) => {
-      const f = rootRaw.nodes[id]?.frame;
+      const f = getOwn(rootRaw.nodes, id)?.frame;
       return f !== undefined && (Math.abs(f.w - size.w) > 1 / 64 || Math.abs(f.h - size.h) > 1 / 64);
     });
     if (resized.length === 0) break;
@@ -339,13 +642,14 @@ export async function composeLayout(
     const note = notesOf.get(id);
     if (note !== undefined) notes.push(note);
     const local = stored.get(id);
-    const placed = nodes[id];
+    const placed = getOwn(nodes, id);
     if (local === undefined || placed === undefined) continue;
     const abs = moved(local, placed.frame.x, placed.frame.y, false);
-    for (const [nid, layout] of Object.entries(abs.nodes)) nodes[nid as NodeId] = layout;
+    for (const [nid, layout] of Object.entries(abs.nodes)) setOwn(nodes, nid as NodeId, layout);
     // The box's own ports are its parent's (C22).
-    nodes[id] = placed.ports === undefined ? abs.nodes[id]! : { ...abs.nodes[id]!, ports: placed.ports };
-    Object.assign(edges, abs.edges);
+    const self = getOwn(abs.nodes, id)!;
+    setOwn(nodes, id, placed.ports === undefined ? self : { ...self, ports: placed.ports });
+    for (const [eid, layout] of Object.entries(abs.edges)) setOwn(edges, eid as EdgeId, layout);
     labels.push(...abs.labels);
     notes.push(...(abs.notes ?? []));
   }
@@ -357,7 +661,11 @@ export async function composeLayout(
   if (crossing.length > 0) {
     merged = routeStraight(input, merged, ctx.metrics);
     const own: Record<LabelId, LabelSpec> = {};
-    for (const e of crossing) if (e.labelId !== null && graph.labels[e.labelId] !== undefined) own[e.labelId] = graph.labels[e.labelId]!;
+    for (const e of crossing) {
+      if (e.labelId === null) continue;
+      const spec = getOwn(graph.labels, e.labelId);
+      if (spec !== undefined) setOwn(own, e.labelId, spec);
+    }
     labels.push(...placeLabels({ ...input, graph: { ...graph, labels: own } }, merged, ctx.metrics).labels);
   }
 
@@ -365,13 +673,29 @@ export async function composeLayout(
   // edges in `graph.edges` order, labels by id (`placeLabels`' own order). So
   // a `grid` box in a `grid` document gives `grid`'s own result (C31).
   const orderedNodes: Record<NodeId, NodeLayout> = {};
-  for (const id of graph.order) if (nodes[id] !== undefined) orderedNodes[id] = nodes[id]!;
-  for (const id of Object.keys(nodes).sort() as NodeId[]) if (orderedNodes[id] === undefined) orderedNodes[id] = nodes[id]!;
+  for (const id of [...graph.order, ...(Object.keys(nodes).sort() as NodeId[])]) {
+    const layout = getOwn(nodes, id);
+    if (layout !== undefined && !Object.hasOwn(orderedNodes, id)) setOwn(orderedNodes, id, layout);
+  }
   const orderedEdges: Record<EdgeId, LayoutResult['edges'][EdgeId]> = {};
-  for (const e of graph.edges) if (merged.edges[e.id] !== undefined) orderedEdges[e.id] = merged.edges[e.id]!;
+  for (const e of graph.edges) {
+    const layout = getOwn(merged.edges, e.id);
+    if (layout !== undefined) setOwn(orderedEdges, e.id, layout);
+  }
   labels.sort((a, b) => (a.labelId < b.labelId ? -1 : a.labelId > b.labelId ? 1 : 0));
+  // A request aborted after its last check did not run to the end either
+  // (fix round 1, item 3): it ends no generation.
+  if (!ctx.signal.aborted) cache?.finish();
   return { ...merged, nodes: orderedNodes, edges: orderedEdges, labels };
 }
+
+/** The worker's cache: one per worker, because this module is loaded once per
+ *  worker (the lazy `compose` chunk), so a respawned worker starts empty. */
+const WORKER_CACHE = new LayoutCache();
+
+/** `composeLayout` with the worker's cache (DD-14 C32): what the worker's
+ *  lazy loader hands the runtime (`apps/web/src/layout.worker.ts`). */
+export const composeInWorker: typeof composeLayout = (root, input, options, plan, engines, ctx) => composeLayout(root, input, options, plan, engines, ctx, WORKER_CACHE);
 
 /** The active boxes directly inside `scope`'s layer that are laid out, with
  *  their sizes. */
@@ -379,8 +703,8 @@ function innerBoxes(graph: SemanticGraph, scope: NodeId | null, sizes: ReadonlyM
   const out = new Map<NodeId, Size>();
   for (const [id, size] of sizes) {
     if (!active.has(id)) continue;
-    let at = graph.nodes[id]?.parent ?? null;
-    while (at !== null && !active.has(at)) at = graph.nodes[at]?.parent ?? null;
+    let at = getOwn(graph.nodes, id)?.parent ?? null;
+    while (at !== null && !active.has(at)) at = getOwn(graph.nodes, at)?.parent ?? null;
     if (at === scope) out.set(id, size);
   }
   return out;
@@ -392,7 +716,7 @@ export function placingEngines(graph: SemanticGraph, plan: LayoutPlan, rootEngin
   const byNode = new Map<NodeId, string>();
   for (const s of plan) if (!byNode.has(s.node)) byNode.set(s.node, s.engine);
   return (id) => {
-    for (let at = graph.nodes[id]?.parent ?? null; at !== null; at = graph.nodes[at]?.parent ?? null) {
+    for (let at = getOwn(graph.nodes, id)?.parent ?? null; at !== null; at = getOwn(graph.nodes, at)?.parent ?? null) {
       const e = byNode.get(at);
       if (e !== undefined) return e;
     }
