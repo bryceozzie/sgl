@@ -218,6 +218,8 @@ Rows where the two differ show the call in bold.
 
 *Amended 2026-09-27 (human decision, F29): B8, per-container engines, is back to Should, agreeing with FR-Y9. The counts above are as reviewed on 2026-09-14.*
 
+*Note 2026-12-01 (design, [DD-15](detailed-design/15-grouping.md); awaiting the human's decisions, not a change of MoSCoW):* DD-15 proposes widening **B13** from `rank: same` to `@layout.rank: same | first | last` (a node hint, native in `elk` only), and **B14** from positions only (`near: bottom-left`) to positions or a sibling (`near: api`), placed by the host for every engine. Groups without a box need no new ID: they are containers (A2) with `@shape: none`. I10 (grouping by tag) is unchanged.
+
 ### Promoted into Must
 
 A8 variables · A9 imports · A18 markdown labels · D6 PNG export · D7 clipboard ·

@@ -2446,6 +2446,28 @@ later. A likely cause, not confirmed: the measure effect's guard holds layout fo
 boot (`hasMeasuredOnce`), so a later edit is laid out and drawn with labels the previous table
 does not have. No golden changed; no product code changed.
 
+**Grouping and placement hints, on `design/grouping`** (branched from `main` at `472a926`; not
+merged). **Design only. No code.** [DD-15](detailed-design/15-grouping.md), for the human's goal of
+grouping elements so they sit near each other, with per-group and whole-system layouts (decisions
+G1-G48, eleven ⚑ for the human). A group without a box is a container with **`@shape: none`** (no
+outline, fill or title unless `@label` is written; compact spacing inside; may name its own engine,
+B8); no new key. Placement hints: **`@order`** made real in all five engines (`elk` through
+semi-interactive crossing minimisation, measured: 0 order inversions on the corpus), an `elk` option
+`order: free | source`, **`@layout.rank: same | first | last`** (B13; `elk` natively, layer
+constraints and a second interactive pass), **`@layout.near`** (B14; a position or a sibling, placed
+by the host in the composer for every engine, on children of the root or of a boundary) and
+**`spacing: compact | normal | roomy`**. Tidiness is measured first (`tidiness()`, `pnpm
+bench:tidy`); an elkjs spike over the 20 `elk` input goldens found ELK's defaults near a local
+optimum, so the only proposed default change is `elk` post-compaction (-5.8 % edge length, crossings
+unchanged; 15 of 20 `elk` goldens would move, the human's call). One optional capability
+(`order`), `apiVersion` stays 1, conformance checks 8 and 9. Five proposed codes: `SGL3008`,
+`SGL4030`-`SGL4033`. Boot ~0.65-0.85 kB with a lazy `placement` chunk (forecast ~182.2 of 184).
+Plan: `feat/tidy-metrics` → `feat/group-frameless` → `feat/order` → `feat/rank` → `feat/spacing` →
+`feat/near` (after `feat/b8-ports`) → `feat/tidy-defaults` (after ⚑7), ~13.5-16 days. Found on the
+way: `elk`'s declared `rank` hint and `grid`'s `span` are accepted and never read; F30 is stale for
+`tree`/`radial`; DD-14 C6 (as built) makes a parent hint on a boundary `SGL4010`, against C24
+(DD-15 §15).
+
 ### 2.1 Open findings
 
 Things a review has found, confirmed against running code, and deliberately **not** fixed yet —
