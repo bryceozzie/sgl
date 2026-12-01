@@ -958,5 +958,62 @@ describe('the per-box cache (DD-14 C32)', () => {
     expect(await both(root, degrading, inputOf(TWO), cache)).toEqual(['b']);
     expect(await both(root, degrading, inputOf(TWO), cache)).toEqual([]);
   });
+
+  it('fix round 1, item 2: what the composer drops is not stored, and a result or key the cache cannot copy is laid out as uncached', async () => {
+    const root = column('t.root');
+    const fn = (): number => 1;
+    const cyclic: Record<string, unknown> = {};
+    cyclic['self'] = cyclic;
+    /** `column`, with `extra` spread over its result and, with `node`, over the scope's own layout. */
+    const adding = (extra: Record<string, unknown>, node = false): LayoutEngine & { calls: (NodeId | null)[] } => {
+      const base = column('t.box', { gap: 3 });
+      return {
+        ...base,
+        async layout(i, c) {
+          const r = await base.layout(i, c);
+          if (!node) return { ...r, ...extra } as LayoutResult;
+          return { ...r, nodes: { ...r.nodes, [i.scope!]: { ...r.nodes[i.scope!]!, ...extra } } };
+        },
+      };
+    };
+    // Fields the composer drops: stored without them.
+    const dropped: [string, Record<string, unknown>][] = [
+      ['a function', { debug: fn }],
+      ['a cycle', { diagnostics: [cyclic] }],
+      ['a BigInt', { layers: [{ id: 'x', z: 1n }] }],
+      ['a Symbol', { debug: Symbol('x') }],
+    ];
+    for (const [what, extra] of dropped) {
+      const box = adding(extra);
+      const cache = new LayoutCache();
+      expect(await both(root, box, inputOf(TWO), cache), what).toEqual(['c', 'b']);
+      expect(await both(root, box, inputOf(TWO), cache), what).toEqual([]);
+    }
+    // Inside a field it keeps: the box is laid out every time, never stored.
+    // (Compared by `toStrictEqual` alone: JSON cannot write the cycle.)
+    for (const [what, extra] of [['a function', { debug: fn }], ['a cycle', { debug: cyclic }], ['a BigInt', { debug: 1n }], ['a Map', { debug: new Map([[1, 2]]) }]] as const) {
+      const box = adding(extra, true);
+      const cache = new LayoutCache();
+      for (let i = 0; i < 2; i += 1) {
+        const before = box.calls.length;
+        const cached = await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, box), ctx(), cache);
+        expect(box.calls.slice(before), what).toEqual(['c', 'b']);
+        expect(cached, what).toStrictEqual(await composeLayout(root, inputOf(TWO), {}, PLAN, registry(root, box), ctx()));
+      }
+      expect(cache.size, what).toBe(0);
+    }
+    // In the key (a plan's options are the worker message's, untrusted): a
+    // BigInt cannot be keyed, and a Map would key as `{}` whatever it holds.
+    const box = column('t.box', { gap: 3 });
+    const cache = new LayoutCache();
+    const big = plan(['b', 't.box', { big: 1n }], ['c', 't.box']);
+    expect(await both(root, box, inputOf(TWO), cache, big)).toEqual(['c', 'b']);
+    expect(await both(root, box, inputOf(TWO), cache, big)).toEqual(['b']);
+    const base = column('t.box');
+    const mapped: LayoutEngine & { calls: (NodeId | null)[] } = { ...base, layout: (i, c) => base.layout(i, { ...c, options: { gap: (c.options['m'] as Map<string, number>).get('gap') ?? 3 } }) };
+    const maps = new LayoutCache();
+    expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map([['gap', 9]]) }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
+    expect(await both(root, mapped, inputOf(TWO), maps, plan(['b', 't.box', { m: new Map() }], ['c', 't.box', { m: new Map() }]))).toEqual(['c', 'b']);
+  });
 });
 

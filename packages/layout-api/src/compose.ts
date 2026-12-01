@@ -226,8 +226,9 @@ type ScopeOutcome = { readonly ok: true; readonly result: LayoutResult; readonly
  *  would also depend on the draws before it in the request). */
 async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, options: Readonly<Record<string, unknown>>, ctx: LayoutContext, cache?: LayoutCache): Promise<ScopeOutcome> {
   if (engine === undefined) return { ok: false, detail: 'not registered in this worker' };
-  const key = cache === undefined ? '' : cacheKey(engine, view, options, ctx.metrics);
-  const hit = cache?.lookup(key, view);
+  // A key that cannot be built (fix round 1, item 2) only skips the cache.
+  const key = cache === undefined ? undefined : cacheKey(engine, view, options, ctx.metrics);
+  const hit = key === undefined ? undefined : cache?.lookup(key, view);
   if (hit !== undefined) return { ok: true, result: structuredClone(hit.result), determinism: hit.determinism };
   let pure = true;
   const scoped: LayoutContext =
@@ -271,7 +272,7 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
   if (invalid) return { ok: false, detail: 'returned invalid geometry' };
   // `ctx.signal` is an input the key does not hold: an engine may return a
   // cheaper result once its request is aborted (fix round 1, item 1).
-  if (pure && !ctx.signal.aborted) cache?.store(key, view, structuredClone(result), engine.capabilities.determinism);
+  if (pure && !ctx.signal.aborted && key !== undefined) cache?.store(key, view, result, engine.capabilities.determinism);
   return { ok: true, result, determinism: engine.capabilities.determinism };
 }
 
@@ -281,7 +282,8 @@ async function runScope(engine: LayoutEngine | undefined, view: LayoutInput, opt
 
 interface CacheEntry {
   /** The box's checked result on its view (after the host fallbacks), before
-   *  the composer moves it. Never handed out: `runScope` returns a copy. */
+   *  the composer moves it: a copy of the fields the composer uses
+   *  (`store`). Never handed out: `runScope` returns a copy. */
   readonly result: LayoutResult;
   readonly determinism: string;
   /** The view's node and edge spans, kept only when the result has notes: a
@@ -372,13 +374,28 @@ export class LayoutCache {
     return undefined;
   }
 
+  /** Stores a copy of the fields of `result` the composer uses (fix round 1,
+   *  item 2): an engine's extra keys, `diagnostics` and `layers` are dropped
+   *  by the composer, so they are not stored. A result whose kept fields are
+   *  not plain data (a function, a Symbol, a BigInt, a cycle, a `Map`, ...)
+   *  is not stored: it is laid out again next time, never a failed request. */
   store(key: string, view: LayoutInput, result: LayoutResult, determinism: string): void {
-    const spans = (result.notes?.length ?? 0) > 0 ? spansOf(view) : undefined;
-    const bytes = 2 * (key.length + JSON.stringify(result).length + (spans?.length ?? 0));
+    const { bounds, nodes, edges, labels, notes } = result;
+    const kept: LayoutResult = { bounds, nodes, edges, labels, ...(notes !== undefined && { notes }) };
+    let json: string;
+    let copy: LayoutResult;
+    try {
+      json = JSON.stringify(kept, plainOnly);
+      copy = structuredClone(kept);
+    } catch {
+      return;
+    }
+    const spans = (notes?.length ?? 0) > 0 ? spansOf(view) : undefined;
+    const bytes = 2 * (key.length + json.length + (spans?.length ?? 0));
     const old = this.#entries.get(key);
     const total = this.#bytes - (old?.bytes ?? 0) + bytes;
     if ((old === undefined && this.#entries.size >= this.limits.entries) || total > this.limits.bytes) return;
-    this.#entries.set(key, { result, determinism, spans, bytes, used: this.#generation });
+    this.#entries.set(key, { result: copy, determinism, spans, bytes, used: this.#generation });
     this.#bytes = total;
   }
 
@@ -393,20 +410,39 @@ export class LayoutCache {
   }
 }
 
+/** A `JSON.stringify` replacer that throws on anything but plain data: JSON
+ *  would drop a function or a Symbol, or write a `Map` or a class instance
+ *  as `{}` (fix round 1, item 2). A null-prototype object is plain. */
+function plainOnly(this: unknown, k: string, v: unknown): unknown {
+  const raw = (this as Record<string, unknown>)[k];
+  if (typeof raw === 'function' || typeof raw === 'symbol') throw new TypeError('not plain data');
+  if (typeof raw === 'object' && raw !== null) {
+    const proto = Object.getPrototypeOf(raw) as unknown;
+    if ((proto !== Object.prototype && proto !== Array.prototype && proto !== null) || Object.getOwnPropertySymbols(raw).length > 0) throw new TypeError('not plain data');
+  }
+  return v;
+}
+
 /** A box's cache key (`LayoutCache`): exact JSON of everything that decides
  *  its result, its nodes' and edges' spans left out. `-0`, `undefined` and
  *  non-finite numbers are kept apart from `0`, a missing key and `null`, and a
  *  string that starts with the marker is escaped, so two different inputs
- *  never share a key. */
-function cacheKey(engine: LayoutEngine, view: LayoutInput, options: Readonly<Record<string, unknown>>, metrics: LayoutContext['metrics']): string {
-  const own = new Set<unknown>(view.graph.edges);
-  for (const id of Object.keys(view.graph.nodes)) own.add(view.graph.nodes[id as NodeId]);
-  return JSON.stringify([engine.id, engine.version, engine.apiVersion, engine.capabilities, options, metrics, view], function (this: unknown, k: string, v: unknown) {
-    if (k === 'span' && own.has(this)) return undefined;
-    if (typeof v === 'number') return Object.is(v, -0) ? '\u0000-0' : Number.isFinite(v) ? v : `\u0000${v}`;
-    if (v === undefined) return '\u0000u';
-    return typeof v === 'string' && v.startsWith('\u0000') ? `\u0000${v}` : v;
-  });
+ *  never share a key. Anything JSON cannot write exactly (`plainOnly`, a
+ *  BigInt, a cycle) gives no key: the box is not cached (fix round 1, item 2). */
+function cacheKey(engine: LayoutEngine, view: LayoutInput, options: Readonly<Record<string, unknown>>, metrics: LayoutContext['metrics']): string | undefined {
+  try {
+    const own = new Set<unknown>(view.graph.edges);
+    for (const id of Object.keys(view.graph.nodes)) own.add(view.graph.nodes[id as NodeId]);
+    return JSON.stringify([engine.id, engine.version, engine.apiVersion, engine.capabilities, options, metrics, view], function (this: unknown, k: string, v: unknown) {
+      plainOnly.call(this, k, v);
+      if (k === 'span' && own.has(this)) return undefined;
+      if (typeof v === 'number') return Object.is(v, -0) ? '\u0000-0' : Number.isFinite(v) ? v : `\u0000${v}`;
+      if (v === undefined) return '\u0000u';
+      return typeof v === 'string' && v.startsWith('\u0000') ? `\u0000${v}` : v;
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /** Every node's and edge's span in a view, as one string. */
